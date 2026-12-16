@@ -107,6 +107,12 @@ async function test() {
       });
       await page.addInitScript(() => {
         if (window !== top) {
+          // Switching tabs while SDL is creating its first window used to
+          // release the worker early, leaving a permanent 0x0 drawing surface.
+          const blur = setInterval(() => {
+            if (window.Module?._backingSizeCache) return clearInterval(blur);
+            if (window.Module?._notifyBrowserFocusLost) window.dispatchEvent(new Event("blur"));
+          }, 4);
           // Probe the changed pixel on the completed WebGL draw, before
           // compositing discards the drawing buffer. No rAF proxy.
           for (const proto of [
@@ -177,6 +183,10 @@ async function test() {
         });
         if (!window.droppedJoin) throw Error("Expected a dropped initial join");
         await session.editor.executeOperation({ action: "list-layers" });
+        const capture = await session.editor.executeOperation({ action: "capture" });
+        const png = new DataView(capture.bytes);
+        if (png.getUint32(16) !== 800 || png.getUint32(20) !== 650)
+          throw Error("Unexpected startup viewport after focus loss");
       }, endpoint);
     }
     const local = await browser.newPage();

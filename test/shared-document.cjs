@@ -84,18 +84,22 @@ async function test() {
     ],
     { stdio: "inherit" },
   );
-  let browser, backend;
+  let browser, peerBrowser, backend;
   try {
-    browser = process.env.TEST_WEBKIT
-      ? await require("playwright-core").webkit.launch({ headless: false })
-      : await chromium.launch({
-          executablePath: process.env.CHROMIUM,
-          headless: true,
-          args: ["--use-angle=swiftshader", "--enable-webgl"],
-        });
+    const mixed = process.env.TEST_MIXED === "1";
+    browser =
+      !mixed && process.env.TEST_WEBKIT
+        ? await require("playwright-core").webkit.launch({ headless: false })
+        : await chromium.launch({
+            executablePath: process.env.CHROMIUM,
+            headless: !mixed,
+            args: ["--use-angle=swiftshader", "--enable-webgl"],
+          });
+    if (mixed) peerBrowser = await require("playwright-core").webkit.launch({ headless: false });
     const pages = [];
     for (const endpoint of endpoints.slice(0, 2)) {
-      const page = await browser.newPage({ viewport: { width: 800, height: 650 } });
+      const owner = pages.length && peerBrowser ? peerBrowser : browser;
+      const page = await owner.newPage({ viewport: { width: 800, height: 650 } });
       pages.push(page);
       page.on("pageerror", (e) => console.error("browser error", e));
       page.on("console", (m) => {
@@ -711,6 +715,7 @@ async function test() {
       metrics.finished = true;
       if (report) fs.writeFileSync(report, JSON.stringify(metrics));
     }
+    await peerBrowser?.close();
     await browser.close();
     const saved = await backend.executeOperation({ action: "save" });
     assert.equal(saved.revision, revision);
@@ -728,6 +733,7 @@ async function test() {
     );
   } finally {
     await backend?.close();
+    await peerBrowser?.close();
     await browser?.close();
     child.kill();
     server.close();

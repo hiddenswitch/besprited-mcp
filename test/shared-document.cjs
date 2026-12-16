@@ -500,6 +500,36 @@ async function test() {
     assert.ok((await workshop.locator("aside a").getAttribute("download")).startsWith("kitchen-"));
     await discard.click();
     await discard.waitFor({ state: "detached", timeout: 5000 });
+    // A revoked session must stop retrying. After the owner restores access,
+    // explicitly selecting that tab should open a fresh, verified replica.
+    const originalConfig = fs.readFileSync(cfg);
+    const revoked = JSON.parse(originalConfig);
+    const user = createHash("sha256").update(endpoints[0].token).digest("hex");
+    delete revoked.principals[user].access.kitchen;
+    const replaceConfig = (data) => {
+      fs.writeFileSync(cfg + ".next", data);
+      fs.renameSync(cfg + ".next", cfg);
+    };
+    replaceConfig(JSON.stringify(revoked));
+    await workshop.click("#save");
+    await workshop.waitForFunction(
+      () => document.querySelector("output").textContent.includes("select the tab to reopen"),
+      null,
+      { timeout: 10000 },
+    );
+    assert.ok(await workshop.locator("#save").isDisabled());
+    replaceConfig(originalConfig);
+    await workshop.click("[data-doc=kitchen]");
+    await workshop.waitForFunction(() => !document.querySelector("#save").disabled, null, {
+      timeout: 10000,
+    });
+    assert.equal(await workshop.locator("iframe").count(), 1);
+    await workshop.click("#save");
+    await workshop.waitForFunction(
+      () => document.querySelector("output").textContent === "Saved revision 1",
+      null,
+      { timeout: 10000 },
+    );
     const minutes = Number(process.env.SHARED_SOAK_MINUTES || 0);
     let revision = 15;
     const samples = Number(process.env.SHARED_LATENCY_SAMPLES || 0);

@@ -465,3 +465,90 @@ test("inspection helpers perform 8x nearest-neighbor scaling, zoom bounding/tili
   assert.equal(fillAudit.enclosedHoleCount, 1);
   assert.deepEqual(fillAudit.enclosedHoles[0].samplePoint, { x: 3, y: 3 });
 });
+
+test("Established documents survive long outages, expire stale requests and stop on denial", async (t) => {
+  const vm = require("node:vm");
+  const sockets = [], timers = new Map(), states = [], failures = [];
+  const document = new EventTarget();
+  const network = new EventTarget();
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    sent = [];
+    constructor() { sockets.push(this); }
+    send(wire) { this.sent.push(JSON.parse(wire)); }
+    close(code = 1005) {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose({ code });
+    }
+    join() {
+      this.onopen();
+      const data = Buffer.from(JSON.stringify({
+        type: "joined", generation: "test", snapshotRevision: 2, revision: 2,
+        chain: "verified", head: "verified", changes: [],
+      }));
+      const bytes = new Uint8Array(4 + data.byteLength);
+      new DataView(bytes.buffer).setUint32(0, data.byteLength);
+      bytes.set(data, 4);
+      this.onmessage({ data: bytes.buffer });
+    }
+  }
+  const exports = {};
+  vm.runInNewContext(fs.readFileSync(require.resolve("../dist/browser"), "utf8"), {
+    exports, URL, ArrayBuffer, TextDecoder, WebSocket: Socket, document,
+    addEventListener: network.addEventListener.bind(network),
+    removeEventListener: network.removeEventListener.bind(network),
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const fire = (ms) => {
+    const fn = [...timers].find(([, delay]) => delay === ms)?.[0];
+    assert.ok(fn, "Missing timer " + ms);
+    timers.delete(fn);
+    fn();
+  };
+  const rpc = exports.openDocumentTransport(
+    { url: "ws://localhost/", document: "a", token: "key",
+      onConnection: (s, terminal) => states.push([s, terminal]) },
+    () => {}, e => failures.push(e.message), true
+  );
+  t.after(() => rpc.close());
+  sockets[0].join();
+  await rpc.ready;
+  const expired = rpc.request({ action: "save" }, 2, "stale");
+  sockets[0].close(1006);
+  await flush();
+  for (const delay of [250, 500, 1000, 2000, 4000, 8000, 8000]) {
+    fire(delay);
+    sockets.at(-1).close(1006);
+    await flush();
+  }
+  fire(30000);
+  await assert.rejects(expired, /timed out/);
+  const saved = rpc.request({ action: "save" }, 2, "fresh");
+  document.hidden = true;
+  network.dispatchEvent(new Event("online"));
+  assert.equal(sockets.length, 8);
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  network.dispatchEvent(new Event("online"));
+  assert.equal(sockets.length, 9);
+  const ws = sockets.at(-1);
+  ws.join();
+  await flush();
+  assert.deepEqual(ws.sent[0].resume, { generation: "test", revision: 2, chain: "verified" });
+  assert.deepEqual(ws.sent.slice(1).map(op => op.id), ["fresh"]);
+  ws.onmessage({ data: JSON.stringify({ type: "reply", id: "fresh", saved: 2 }) });
+  assert.equal((await saved).saved, 2);
+  assert.equal(timers.size, 0);
+  assert.equal(failures.length, 0);
+  ws.close(1008);
+  await flush();
+  assert.deepEqual(states.at(-1), ["offline", true]);
+  assert.equal(failures.length, 1);
+  assert.equal(timers.size, 0);
+  network.dispatchEvent(new Event("online"));
+  assert.equal(sockets.length, 9);
+});

@@ -750,7 +750,7 @@ export interface DocumentEndpoint {
   document: string;
   token: string;
   onDraft?: (draft: DocumentDraft, discard: () => Promise<void>) => void;
-  onConnection?: (state: "online" | "offline") => void;
+  onConnection?: (state: "online" | "offline", terminal?: boolean) => void;
 }
 interface DocumentCommit {
   chain: string;
@@ -795,6 +795,16 @@ export function openDocumentTransport(
   let closed = false;
   let connected = false;
   let attempts = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  function cancelRetry() {
+    clearTimeout(retry);
+    retry = undefined;
+    globalThis.removeEventListener?.("online", wake);
+    globalThis.document?.removeEventListener("visibilitychange", wake);
+  }
+  function wake() {
+    if (retry !== undefined && !globalThis.document?.hidden) connect();
+  }
   let socket: WebSocket;
   const pending = new Map<
     string,
@@ -810,12 +820,16 @@ export function openDocumentTransport(
     if (closed) return;
     closed = true;
     connected = false;
+    cancelRetry();
     socket.close();
     const cause = error ?? new Error("Document closed");
     rejectJoin(cause);
     pending.forEach((p) => p.reject(cause));
     pending.clear();
-    if (error && generation) onDisconnect(error);
+    if (error && generation) {
+      endpoint.onConnection?.("offline", true);
+      onDisconnect(error);
+    }
   }
   let chain = "";
   let incoming = Promise.resolve();
@@ -833,6 +847,7 @@ export function openDocumentTransport(
     if (notify) await onChange(event);
   }
   function connect() {
+    cancelRetry();
     if (closed) return;
     const ws = (socket = new WebSocket(url, "besprited.v1"));
     ws.binaryType = "arraybuffer";
@@ -914,17 +929,26 @@ export function openDocumentTransport(
       clearTimeout(timer);
       incoming = incoming.then(() => {
         queued = 0;
-        endpoint.onConnection?.("offline");
         connected = false;
         if (closed) return;
         // A second Safari tab can lose its first socket while WASM loads.
         // Retry transient joins only. Policy and protocol failures are final.
         const transientJoin = [1005, 1006, 1012, 1013].includes(event.code);
-        if (event.code === 1008 || (generation ? attempts >= 5 : !transientJoin || attempts >= 2)) {
+        // An established replica can spend minutes suspended or offline.
+        // Bound the retry delay, keeping its verified resume point intact.
+        const transientResume = transientJoin || [1000, 1001, 1011, 1014].includes(event.code);
+        if (generation ? !transientResume : !transientJoin || attempts >= 2) {
           close(new Error("Document connection closed. Reopen to resync."));
           return;
         }
-        setTimeout(connect, 250 * 2 ** attempts++);
+        endpoint.onConnection?.("offline");
+        if (closed) return;
+        retry = setTimeout(connect, 250 * 2 ** attempts);
+        attempts = Math.min(attempts + 1, 5);
+        if (generation) {
+          globalThis.addEventListener?.("online", wake);
+          globalThis.document?.addEventListener("visibilitychange", wake);
+        }
       });
     };
   }
@@ -937,7 +961,13 @@ export function openDocumentTransport(
         if (pending.has(id) || pending.size >= 64)
           return reject(new Error("Document request queue full or duplicate ID"));
         const wire = JSON.stringify({ ...intent, id, base, generation });
-        const timeout = setTimeout(() => close(new Error("Document response timed out")), 30000);
+        const timeout = setTimeout(() => {
+          // Expire this operation without abandoning the verified replica.
+          // Never resend an expired mutation. Its receipt may still arrive.
+          pending.delete(id);
+          reject(new Error("Document response timed out"));
+          if (connected && socket.readyState === WebSocket.OPEN) socket.close();
+        }, 30000);
         pending.set(id, {
           wire,
           resolve: (r) => {
@@ -1094,14 +1124,14 @@ export async function connectSharedIframe(
   const transport = openDocumentTransport(
     {
       ...endpoint,
-      onConnection(state) {
+      onConnection(state, terminal) {
         online = state === "online";
         if (!online) iframe.inert = true;
         else if (opened)
           void queue.then(() => {
             if (online && !closed) iframe.inert = false;
           });
-        endpoint.onConnection?.(state);
+        endpoint.onConnection?.(state, terminal);
       },
     },
     apply,

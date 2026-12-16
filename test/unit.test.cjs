@@ -552,3 +552,41 @@ test("Established documents survive long outages, expire stale requests and stop
   network.dispatchEvent(new Event("online"));
   assert.equal(sockets.length, 9);
 });
+
+test("paint inherits a single color choice through tool, batch and pixel defaults", () => {
+  const parse = (fields) => pkg.parseEditorAction({ action: "paint", ...fields });
+  const rgba = [10, 20, 30, 85];
+  const { batches } = parse({
+    paletteIndex: 0,
+    batches: [
+      { layer: 1, pixels: [[0, 1], { x: 1, y: 1, rgba }] },
+      { layer: 2, rgba, pixels: [[0, 2], { x: 2, y: 2, paletteIndex: 42 }] },
+    ],
+  });
+  assert.deepEqual(batches[0].pixels, [{ x: 0, y: 1, paletteIndex: 0 }, { x: 1, y: 1, rgba }]);
+  assert.deepEqual(batches[1].pixels, [{ x: 0, y: 2, rgba }, { x: 2, y: 2, paletteIndex: 42 }]);
+  for (const color of [{ rgba, paletteIndex: 9 }, ...[-1, 256, 1.5, null, "7"].map(paletteIndex => ({ paletteIndex }))]) {
+    assert.throws(() => parse({ ...color, pixels: [[1, 1]] }));
+    assert.throws(() => parse({ batches: [{ ...color, pixels: [[1, 1]] }] }));
+    assert.throws(() => parse({ pixels: [{ x: 1, y: 1, ...color }] }));
+  }
+});
+
+test("network paint distinguishes packed RGBA from explicit indices and guards unique leaf lookup", async () => {
+  const layers = [{ index: 2, name: "Card", path: "Invite/Card" }];
+  const calls = [];
+  const apply = pkg.networkOperations({ document: "menu" }, { layers }, async intent => {
+    calls.push(intent);
+    return { data: { layers }, revision: 5, saved: 5, png: "" };
+  });
+  const action = pkg.parseEditorAction({
+    action: "paint", layerPath: "Card", paletteIndex: 42,
+    pixels: [[0, 0], { x: 1, y: 0, rgba: [42, 0, 0, 0] }],
+  });
+  await apply(action);
+  assert.deepEqual(calls.map(c => c.action), ["layers", "paint", "save", "render"]);
+  assert.equal(calls[1].expectedRevision, 5);
+  assert.deepEqual(calls[1].pixels, [[2, 0, 0, { paletteIndex: 42 }], [2, 1, 0, 42]]);
+  layers.push({ index: 3, name: "Card", path: "Other/Card" });
+  await assert.rejects(apply(action), /ambiguous/);
+});

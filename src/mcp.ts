@@ -22,6 +22,7 @@ import {
   type EditorAction,
   type RgbaTuple,
   normalizePaintPixels,
+  paintDefault,
   parseEditorAction,
   rgbaTupleSchema,
 } from "./operations";
@@ -122,6 +123,13 @@ const LAYER_SELECTOR_SCHEMA = {
   anyOf: [{ type: "string" }, { type: "integer", minimum: 0, maximum: 65535 }],
 };
 
+const PALETTE_INDEX = {
+  type: "integer",
+  minimum: 0,
+  maximum: 255,
+  description: "Exact indexed sprite slot, mutually exclusive with rgba. The transparent slot clears normal layers.",
+};
+
 const PIXEL_ITEMS_SCHEMA = {
   anyOf: [
     {
@@ -130,6 +138,7 @@ const PIXEL_ITEMS_SCHEMA = {
       properties: {
         x: { type: "integer", minimum: 0, maximum: 65535 },
         y: { type: "integer", minimum: 0, maximum: 65535 },
+        paletteIndex: PALETTE_INDEX,
         rgba: {
           type: "array",
           items: { type: "integer", minimum: 0, maximum: 255 },
@@ -477,15 +486,19 @@ const TOOL_DESCRIPTORS = [
     inputSchema: {
       type: "object",
       properties: {
+        expectedRevision: { type: "integer", minimum: 0 },
+        paletteIndex: PALETTE_INDEX,
+        rgba: { type: "array", items: { type: "integer", minimum: 0, maximum: 255 }, minItems: 4, maxItems: 4 },
         edits: {
           type: "array",
-          description: "Single candidate multi-layer patch: [{ layerPath?, layer?, pixels, rgba? }].",
+          description: "A patch with a layer or layerPath and pixels per edit. Set rgba or paletteIndex as an optional default.",
           items: {
             type: "object",
             required: ["pixels"],
             properties: {
               layer: { type: "integer", minimum: 0, maximum: 65535 },
               layerPath: { type: "string" },
+              paletteIndex: PALETTE_INDEX,
               rgba: {
                 type: "array",
                 items: { type: "integer", minimum: 0, maximum: 255 },
@@ -514,6 +527,7 @@ const TOOL_DESCRIPTORS = [
                   properties: {
                     layer: { type: "integer", minimum: 0, maximum: 65535 },
                     layerPath: { type: "string" },
+                    paletteIndex: PALETTE_INDEX,
                     rgba: {
                       type: "array",
                       items: { type: "integer", minimum: 0, maximum: 255 },
@@ -551,7 +565,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_paint",
     description:
-      "Paint source pixels on the open .ase/.aseprite document in a single transactional undo step, persist the layered file, and return the live SDL viewport PNG. Supports single layer/layerPath (`pixels`) OR multi-layer atomic patches (`batches: [{ layerPath, pixels, rgba? }]`) undone in one step, plus `expectedRevision` stale-revision guard.",
+      "Paint source pixels on the open .ase/.aseprite document in a single transactional undo step, persist the layered file, and return the live SDL viewport PNG. Use pixels for one layer or batches for multiple layers. Supply exact rgba or paletteIndex at tool, batch or pixel level. Set expectedRevision to guard against stale edits.",
     inputSchema: {
       type: "object",
       properties: {
@@ -577,6 +591,7 @@ const TOOL_DESCRIPTORS = [
           minimum: 0,
           description: "Optional revision guard: rejects the edit if the host's current revision differs.",
         },
+        paletteIndex: PALETTE_INDEX,
         rgba: {
           type: "array",
           items: { type: "integer", minimum: 0, maximum: 255 },
@@ -588,7 +603,7 @@ const TOOL_DESCRIPTORS = [
           type: "array",
           minItems: 1,
           maxItems: 16384,
-          description: "Array of {x, y, rgba:[r,g,b,a]} pixel objects or [x, y] coordinate pairs.",
+          description: "Array of {x, y, rgba:[r,g,b,a]} or {x,y,paletteIndex} pixel objects or [x, y] coordinate pairs.",
           items: PIXEL_ITEMS_SCHEMA,
         },
         batches: {
@@ -596,13 +611,14 @@ const TOOL_DESCRIPTORS = [
           minItems: 1,
           maxItems: 64,
           description:
-            "Optional multi-layer atomic transaction: [{ layerPath?, layer?, rgba?, pixels }] committed as a single undo step.",
+            "Atomic layer edits with optional rgba or paletteIndex defaults.",
           items: {
             type: "object",
             required: ["pixels"],
             properties: {
               layer: { type: "integer", minimum: 0, maximum: 65535 },
               layerPath: { type: "string" },
+              paletteIndex: PALETTE_INDEX,
               rgba: {
                 type: "array",
                 items: { type: "integer", minimum: 0, maximum: 255 },
@@ -923,6 +939,7 @@ export class BespritedMcpServer {
   }
 
   private async runInspect(query: Record<string, unknown>): Promise<{
+    revision?: number;
     data: Record<string, unknown>;
     raw: Uint8Array;
   }> {
@@ -931,7 +948,7 @@ export class BespritedMcpServer {
       query,
     });
     const raw = res.rawBase64 ? new Uint8Array(Buffer.from(res.rawBase64, "base64")) : new Uint8Array(0);
-    return { data: res.data ?? {}, raw };
+    return { data: res.data ?? {}, raw, revision: res.revision };
   }
 
   private async handleCaptureRegion(args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1620,9 +1637,10 @@ export class BespritedMcpServer {
     let maxX = Number.NEGATIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
 
+    const sharedColor = paintDefault(args);
     const normalizedVariants = rawVariants.map((variant) => {
       const patchBatches = variant.edits.map((e) => {
-        const fallback = e.rgba !== undefined ? rgbaTupleSchema.parse(e.rgba) : undefined;
+        const fallback = paintDefault(e, sharedColor);
         const pixels = normalizePaintPixels(e.pixels, fallback);
         for (const p of pixels) {
           if (p.x < minX) minX = p.x;
@@ -1665,6 +1683,8 @@ export class BespritedMcpServer {
       ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
       ...explicitRect,
     });
+    if (args.expectedRevision !== undefined && args.expectedRevision !== baseRes.revision)
+      throw new Error("Stale revision for preview");
     const crop = baseRes.data.rect as SourceRect;
 
     const panels: SheetPanelInput[] = [
@@ -1679,6 +1699,7 @@ export class BespritedMcpServer {
         ...crop,
         patchBatches: v.patchBatches,
       });
+      if (vRes.revision !== baseRes.revision) throw new Error("Revision changed during preview");
       const diff = buildDiffMask1x(baseRes.raw, vRes.raw, crop.width, crop.height);
       panels.push({
         label: `${v.label} (${diff.changedPixels}PX)`,
@@ -1700,6 +1721,7 @@ export class BespritedMcpServer {
     const sheet = composeComparisonSheet(panels, { requestedZoom, layout: "horizontal" });
     const structured = {
       sourceRect: crop,
+      revision: baseRes.revision,
       variants: variantStats,
       outputWidth: sheet.width,
       outputHeight: sheet.height,

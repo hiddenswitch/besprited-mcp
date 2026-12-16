@@ -19,11 +19,10 @@ const undoSteps = z.number().int().min(1).max(32);
 export const rgbaTupleSchema = z.tuple([component, component, component, component]);
 export type RgbaTuple = z.infer<typeof rgbaTupleSchema>;
 
-export const paintPixelSchema = z.object({
-  x: index,
-  y: index,
-  rgba: rgbaTupleSchema,
-});
+export const paintPixelSchema = z.union([
+  z.object({ x: index, y: index, rgba: rgbaTupleSchema, paletteIndex: z.never().optional() }),
+  z.object({ x: index, y: index, paletteIndex: component, rgba: z.never().optional() }),
+]);
 export type PaintPixel = z.infer<typeof paintPixelSchema>;
 
 const layerPathSchema = z
@@ -108,26 +107,35 @@ export type BespritedSaveKind = "save" | "save-copy";
 
 const shorthandCoordinatePairSchema = z.tuple([index, index]);
 
-/**
- * Normalizes either canonical `[{ x, y, rgba }]` objects or shorthand `[[x, y], ...]` coordinate
- * pairs combined with a shared `defaultRgba` tuple into validated `PaintPixel[]`.
- */
+export function paintDefault(
+  value: { rgba?: unknown; paletteIndex?: unknown },
+  fallback?: RgbaTuple | number
+): RgbaTuple | number | undefined {
+  if (value.paletteIndex !== undefined) {
+    if (value.rgba !== undefined) throw new Error("Specify either paletteIndex or rgba.");
+    return component.parse(value.paletteIndex);
+  }
+  return value.rgba === undefined ? fallback : rgbaTupleSchema.parse(value.rgba);
+}
+
 export function normalizePaintPixels(
   input: unknown,
-  defaultRgba: RgbaTuple = [53, 47, 68, 255]
+  color: RgbaTuple | number = [53, 47, 68, 255]
 ): PaintPixel[] {
-  const validatedDefault = rgbaTupleSchema.parse(defaultRgba);
+  const shared = typeof color === "number"
+    ? { paletteIndex: component.parse(color) }
+    : { rgba: rgbaTupleSchema.parse(color) };
   if (!Array.isArray(input) || input.length < 1 || input.length > 16384) {
     throw new Error("Paint requires between 1 and 16384 pixels.");
   }
   return input.map((entry) => {
     if (Array.isArray(entry)) {
       const [x, y] = shorthandCoordinatePairSchema.parse(entry);
-      return { x, y, rgba: validatedDefault };
+      return { x, y, ...shared };
     }
-    if (entry && typeof entry === "object" && !("rgba" in entry)) {
+    if (entry && typeof entry === "object" && !("rgba" in entry) && !("paletteIndex" in entry)) {
       const rec = entry as { x: unknown; y: unknown };
-      return paintPixelSchema.parse({ x: rec.x, y: rec.y, rgba: validatedDefault });
+      return paintPixelSchema.parse({ x: rec.x, y: rec.y, ...shared });
     }
     return paintPixelSchema.parse(entry);
   });
@@ -143,9 +151,10 @@ export function parseEditorAction(raw: unknown): EditorAction {
       expectedRevision?: unknown;
       pixels?: unknown;
       rgba?: unknown;
+      paletteIndex?: unknown;
       batches?: unknown;
     };
-    const sharedFallback = obj.rgba !== undefined ? rgbaTupleSchema.parse(obj.rgba) : undefined;
+    const sharedFallback = paintDefault(obj);
     if (Array.isArray(obj.batches) && obj.batches.length > 0) {
       const batches = obj.batches.map((b) => {
         const bo = (b ?? {}) as {
@@ -153,13 +162,13 @@ export function parseEditorAction(raw: unknown): EditorAction {
           layerPath?: unknown;
           pixels?: unknown;
           rgba?: unknown;
+          paletteIndex?: unknown;
         };
-        const bRgba =
-          bo.rgba !== undefined ? rgbaTupleSchema.parse(bo.rgba) : sharedFallback;
+        const batchColor = paintDefault(bo, sharedFallback);
         return paintBatchSchema.parse({
           ...(bo.layer !== undefined ? { layer: bo.layer } : {}),
           ...(bo.layerPath !== undefined ? { layerPath: bo.layerPath } : {}),
-          pixels: normalizePaintPixels(bo.pixels, bRgba),
+          pixels: normalizePaintPixels(bo.pixels, batchColor),
         });
       });
       return editorActions.parse({

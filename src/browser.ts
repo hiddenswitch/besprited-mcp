@@ -721,7 +721,7 @@ export function connectPollingEditorSession<TRef extends { project: string }>(
   };
 }
 
-export type DocumentPixel = [layer: number, x: number, y: number, color: number];
+export type DocumentPixel = [layer: number, x: number, y: number, color: number | { paletteIndex: number }];
 export type DocumentIntent =
   | { action: "receipt"; op: string }
   | Extract<EditorAction, { action: "structure" }>
@@ -765,7 +765,7 @@ interface DocumentJoin {
   head: string;
   generation: string;
   revision: number;
-  meta: { layers: { index: number; path: string }[]; [key: string]: unknown };
+  meta: { layers: { index: number; path: string; name?: string }[]; [key: string]: unknown };
   bytes: ArrayBuffer;
   changes: DocumentCommit[];
 }
@@ -1319,17 +1319,21 @@ export function networkOperations(
         }
         const pixels: DocumentPixel[] = [];
         for (const b of action.batches ?? [action]) {
-          const matches = meta.layers.filter((l) => l.path === b.layerPath);
+          let matches = meta.layers.filter((l) => l.path === b.layerPath);
+          if (!matches.length && b.layerPath)
+            matches = meta.layers.filter((l) => l.name === b.layerPath);
           if (b.layerPath && matches.length !== 1)
             throw new Error("Unknown or ambiguous layer path");
           const layer = b.layerPath ? matches[0].index : b.layer;
           if (layer === undefined) throw new Error("Specify a shared document layer");
-          for (const {
-            x,
-            y,
-            rgba: [r, g, blue, a],
-          } of b.pixels ?? [])
-            pixels.push([layer, x, y, (r | (g << 8) | (blue << 16) | (a << 24)) >>> 0]);
+          for (const point of b.pixels ?? []) {
+            const { x, y, paletteIndex } = point;
+            if (paletteIndex !== undefined) pixels.push([layer, x, y, { paletteIndex }]);
+            else {
+              const [r, g, blue, a] = point.rgba;
+              pixels.push([layer, x, y, (r | (g << 8) | (blue << 16) | (a << 24)) >>> 0]);
+            }
+          }
         }
         committed = (
           await request({

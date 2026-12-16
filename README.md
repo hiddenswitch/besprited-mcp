@@ -24,7 +24,7 @@ All inspection tools composite or read directly from the in-memory sprite under 
 
 ### Live Editing, Layer Groups & Viewport Operations
 - **`besprited_capture`** (`action: "capture"`): Captures the live Besprited SDL editor UI viewport (including panels, zoom, and overlays) as a PNG without modifying the document.
-- **`besprited_paint`** (`action: "paint"`): Applies source-grid pixels (`[{ x, y, rgba }]` or shorthand `[[x, y], ...]` + `rgba`) on `layer` or nested `layerPath` — or multi-layer atomic `batches: [{ layerPath, pixels, rgba? }]` — inside a **single transactional undo step**, supports `expectedRevision` stale-revision guarding, commits losslessly via Besprited's native Save handshake, and returns the updated SDL viewport PNG.
+- **`besprited_paint`** (`action: "paint"`): Applies source-grid pixels (`[{ x, y, rgba }]` or `[{ x, y, paletteIndex }]` or shorthand `[[x, y], ...]` with a default color) on `layer` or nested `layerPath` — or multi-layer atomic `batches: [{ layerPath, pixels, rgba? }]` — inside a **single transactional undo step**, supports `expectedRevision` stale-revision guarding, commits losslessly via Besprited's native Save handshake, and returns the updated SDL viewport PNG.
 - **`besprited_set_layer_visibility`**: Updates `visible`, `editable`, Timeline `collapsed`, or active `select` on a layer or group by `layerPath` or `layer` index (with optional `save: true`).
 - **`besprited_undo` / `besprited_redo`** (`action: "undo" | "redo"`, `steps: 1..32`): Reverts or re-applies N transactional batches, commits the updated `.aseprite` document, and returns the updated SDL viewport PNG.
 - **`besprited_save`** (`action: "save"`): Explicitly triggers Besprited's native `Save` / `Save-Copy` handshake (layer groups open and save natively in read-write `save` mode; `save-copy` preserves originals only when unsupported chunks such as tilemaps require conversion).
@@ -132,3 +132,24 @@ To run the integration test, build with npm run build in a private checkout, act
 Set TEST_WEBKIT=1 for headed Playwright WebKit or TEST_MIXED=1 to run headed Chrome and WebKit together with MCP. Set SHARED_LONG_RESUME=1 to hold a peer offline for 150 commits and verify its queued save includes all 150 commits. Set SHARED_SESSION_SECONDS=30 to force frequent session renewals during a soak. Set SHARED_LATENCY_SAMPLES=100 and SHARED_LATENCY_REPORT to a private JSON path to measure a simulated 50 ms round trip with a remote WebGL pixel probe. Set SHARED_SOAK_MINUTES=72 and SHARED_REPORT to a private report path for the sustained run. The two browser replicas verify each edit while another page switches project tabs. The test reconnects a peer and saves all three documents every 30 seconds. These are disposable project copies. WebKit on Linux does not establish Safari compatibility.
 
 For actual tab suspension, set SHARED_FREEZE_SECONDS=930 on a headed test display with CHROMIUM pointing to Chrome. The harness starts a separate temporary Chrome profile on loopback with focus emulation disabled. It freezes a background tab, applies two MCP changes across the default 900-second session expiry, then verifies freeze and resume events, a replacement socket, the final pixel and the saved revision. For a shorter run set SHARED_SESSION_SECONDS=30 and SHARED_FREEZE_SECONDS=38. Use a test timeout longer than the freeze plus browser setup and teardown.
+
+### Indexed paint and preview
+
+Run `npm run build` and use a matching Besprited web bundle via `BESPRITED_DIR`. Update both the watch daemon and the stdio client. For shared sessions use the matching worker, Python service and browser bridge. Version .7 cannot apply indexed paint.
+
+Read `indexed`, `transparentIndex`, the target layer and the revision from `besprited_list_layers`. Preview with `besprited_preview_patch` and then pass its revision as `expectedRevision` to `besprited_paint`. This example assumes an indexed document at revision 12 with transparent slot 42 and a translucent color in the active frame palette.
+
+```json
+{
+  "expectedRevision": 12,
+  "paletteIndex": 42,
+  "batches": [
+    {"layerPath": "Invite/Card", "pixels": [[0, 0], {"x": 1, "y": 0, "paletteIndex": 9}]},
+    {"layer": 2, "rgba": [15, 25, 35, 85], "pixels": [[2, 0], [3, 0]]}
+  ]
+}
+```
+
+For preview replace `batches` with `edits`. Each entry of `variants[].edits` accepts the same colors. Preview leaves the revision and undo history unchanged. A paint commits all batches in one undo step.
+
+Set one of `paletteIndex` or `rgba` at each level. A pixel overrides its batch, which overrides the tool default. An explicit slot must exist in the frame palette and be in 0–255. This preserves duplicate slots. On ordinary layers alpha zero clears to the document’s transparent slot. Other colors require an exact RGBA match, including partial alpha. The first matching non-mask slot wins. Background layers treat the mask slot as an ordinary color. No nearest-color conversion or palette insertion occurs. RGB documents accept only RGBA. Invalid colors reject the entire paint. Prefer full paths for nested layers. Unique leaf names also work.

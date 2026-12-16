@@ -356,3 +356,73 @@ test("Large checkpoints keep the disk barrier and recover from a rejected write"
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("indexed browser preview, duplicate slots, partial alpha, guards and undo", { timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "indexed-"));
+  const input = path.join(dir, "input.aseprite");
+  const output = path.join(dir, "output.aseprite");
+  const script = path.join(dir, "fixture.lua");
+  fs.writeFileSync(script, `
+    local s = Sprite(8,8,ColorMode.INDEXED)
+    s.transparentColor = 42
+    local p = Palette(100)
+    p:setColor(3, Color{r=10,g=20,b=30,a=255})
+    p:setColor(9, p:getColor(3))
+    p:setColor(7, Color{r=15,g=25,b=35,a=85})
+    s:setPalette(p)
+    s.cels[1].image:clear(42)
+    s.cels[1].image:drawPixel(0,0,9)
+    s:saveAs(app.params.dest)
+  `);
+  execFileSync(ASEPRITE_BIN, ["-b", "--script-param", "dest=" + input, "--script", script], { timeout: 10000 });
+  const host = await pkg.launchBespritedPlaywrightHost({
+    filePath: input, outputPath: output, bespritedDir: BESPRITED_DIR,
+    headless: true, executablePath: CHROME_BIN, viewport: { width: 960, height: 720 },
+  });
+  try {
+    const server = new pkg.BespritedMcpServer({ backend: host });
+    const call = async (name, args, reject = false) => {
+      const { result } = await server.handlePayload({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "besprited_" + name, arguments: args },
+      });
+      assert.equal(result.isError, reject, result.content.find(c => c.type === "text")?.text);
+      return result.structuredContent;
+    };
+    const slots = async () => {
+      const { data } = await host.executeOperation({
+        action: "inspect-document", query: { mode: "probe-points", points: [[0,0], [1,0], [2,0], [3,0]] },
+      });
+      return data.points.map(p => p.contributions[0]?.paletteIndex ?? 42);
+    };
+    const edit = { layer: 0, pixels: [[0,0], { x: 1, y: 0, paletteIndex: 9 },
+      { x: 2, y: 0, rgba: [15,25,35,85] }, { x: 3, y: 0, rgba: [10,20,30,255] }] };
+    const preview = { paletteIndex: 42, edits: [edit], expectedRevision: 0 };
+    assert.equal((await call("preview_patch", preview)).variants[0].changedCompositePixels, 4);
+    const original = [9,42,42,42];
+    assert.deepEqual(await slots(), original);
+    for (const bad of [{ paletteIndex: 100 }, { rgba: [15,25,35,255] }]) {
+      const invalid = { layer: 0, pixels: [{ x: 0, y: 0, paletteIndex: 42 }, { x: 1, y: 0, ...bad }] };
+      await call("preview_patch", { edits: [invalid] }, true);
+      await call("paint", invalid, true);
+      assert.deepEqual(await slots(), original);
+    }
+    const paint = { batches: [{ ...edit, paletteIndex: 42 }], expectedRevision: 0 };
+    assert.equal((await call("paint", paint)).revision, 1);
+    await call("paint", paint, true);
+    await call("preview_patch", preview, true);
+    assert.deepEqual(await slots(), [42,9,7,3]);
+    fs.writeFileSync(script, `
+      local s=app.sprite
+      local c=s.cels[1]
+      assert(s.transparentColor==42 and s.palettes[1]:getColor(7).alpha==85)
+      for x,id in ipairs({9,7,3}) do assert(c.image:getPixel(x-c.position.x,-c.position.y)==id) end
+      print('verified')
+    `);
+    assert.match(execFileSync(ASEPRITE_BIN, ["-b", output, "--script", script], { timeout: 10000 }).toString(), /verified/);
+    await call("undo", {});
+    assert.deepEqual(await slots(), original);
+  } finally {
+    await host.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

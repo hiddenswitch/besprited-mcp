@@ -723,6 +723,17 @@ export function connectPollingEditorSession<TRef extends { project: string }>(
 
 export type DocumentPixel = [layer: number, x: number, y: number, color: number];
 export type DocumentIntent =
+  | { action: "receipt"; op: string }
+  | Extract<EditorAction, { action: "structure" }>
+  | {
+      action: "structure";
+      kind: "flags";
+      index: number;
+      visible?: boolean;
+      editable?: boolean;
+      collapsed?: boolean;
+      expectedRevision?: number;
+    }
   | { action: "layers" }
   | {
       action: "paint";
@@ -738,13 +749,19 @@ export interface DocumentEndpoint {
   url: string;
   document: string;
   token: string;
+  onDraft?: (draft: DocumentDraft, discard: () => Promise<void>) => void;
+  onConnection?: (state: "online" | "offline") => void;
 }
 interface DocumentCommit {
+  chain: string;
   revision: number;
   op: string;
   body: string;
 }
 interface DocumentJoin {
+  snapshotRevision: number;
+  snapshotHash: string;
+  head: string;
   generation: string;
   revision: number;
   meta: { layers: { index: number; path: string }[]; [key: string]: unknown };
@@ -798,10 +815,20 @@ export function openDocumentTransport(
     pending.clear();
     if (error && generation) onDisconnect(error);
   }
-  function change(event: DocumentCommit) {
+  let chain = "";
+  let incoming = Promise.resolve();
+  let queued = 0;
+  async function hash(bytes: Uint8Array<ArrayBuffer>) {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
+  }
+  async function change(event: DocumentCommit, notify = true) {
     if (event.revision !== cursor + 1) throw new Error("Non-contiguous document changes");
+    const expected = await hash(new TextEncoder().encode(chain + "\n" + event.body));
+    if (expected !== event.chain) throw new Error("Document digest mismatch");
+    chain = expected;
     cursor = event.revision;
-    onChange(event);
+    if (notify) onChange(event);
   }
   function connect() {
     if (closed) return;
@@ -813,48 +840,73 @@ export function openDocumentTransport(
           version: 1,
           document: endpoint.document,
           token: endpoint.token,
-          resume: generation ? { generation, revision: cursor } : undefined,
+          verified: true,
+          resume: generation ? { generation, revision: cursor, chain } : undefined,
         }),
       );
     ws.onmessage = (event) => {
-      if (closed) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (data.type === "joined" && !connected) {
-          clearTimeout(timer);
-          if (generation) {
-            if (generation !== data.generation) throw new Error("Shared document replaced");
-            data.changes.forEach(change);
-            if (cursor !== data.revision) throw new Error("Incomplete replay");
-          } else {
-            generation = data.generation;
-            cursor = data.revision;
-            resolveJoin(data);
-          }
-          connected = true;
-          attempts = 0;
-          // Operation IDs and base revisions survive lost acknowledgements.
-          pending.forEach((p) => ws.send(p.wire));
-        } else if (data.type === "commit" && connected) change(data);
-        else if (data.type === "reply") {
-          const p = pending.get(data.id);
-          pending.delete(data.id);
-          if (data.error) p?.reject(new Error(data.error));
-          else p?.resolve(data);
-        } else throw new Error("Unexpected document message");
-      } catch (e) {
-        close(e as Error);
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
+      if (++queued > 128) {
+        ws.close();
+        return;
       }
+      incoming = incoming
+        .then(async () => {
+          --queued;
+          if (closed || ws !== socket) return;
+          const data = JSON.parse(event.data);
+          if (data.type === "joined" && !connected) {
+            clearTimeout(timer);
+            const resuming = !!generation;
+            if (resuming) {
+              if (
+                generation !== data.generation ||
+                cursor !== data.snapshotRevision ||
+                chain !== data.chain
+              )
+                throw new Error("Wrong document resume point");
+            } else {
+              if (
+                !data.snapshotHash ||
+                (await hash(Uint8Array.from(atob(data.bytes), (c) => c.charCodeAt(0)))) !==
+                  data.snapshotHash
+              )
+                throw new Error("Invalid document checkpoint");
+              cursor = data.snapshotRevision;
+              chain = data.chain;
+            }
+            for (const item of data.changes) await change(item, resuming);
+            if (cursor !== data.revision || chain !== data.head)
+              throw new Error("Incomplete document replay");
+            generation = data.generation;
+            connected = true;
+            attempts = 0;
+            if (!resuming) resolveJoin(data);
+            endpoint.onConnection?.("online");
+            if (ws.readyState === WebSocket.OPEN) pending.forEach((p) => ws.send(p.wire));
+          } else if (data.type === "commit" && connected) await change(data);
+          else if (data.type === "reply") {
+            const p = pending.get(data.id);
+            pending.delete(data.id);
+            if (data.error) p?.reject(new Error(data.error));
+            else p?.resolve(data);
+          } else throw new Error("Unexpected document message");
+        })
+        .catch((e) => close(e as Error));
     };
     ws.onclose = (event) => {
       clearTimeout(timer);
-      connected = false;
-      if (closed) return;
-      if (!generation || event.code === 1008 || attempts >= 5) {
-        close(new Error("Document connection closed. Reopen to resync."));
-        return;
-      }
-      setTimeout(connect, 250 * 2 ** attempts++);
+      incoming = incoming.then(() => {
+        queued = 0;
+        endpoint.onConnection?.("offline");
+        connected = false;
+        if (closed) return;
+        if (!generation || event.code === 1008 || attempts >= 5) {
+          close(new Error("Document connection closed. Reopen to resync."));
+          return;
+        }
+        setTimeout(connect, 250 * 2 ** attempts++);
+      });
     };
   }
   connect();
@@ -884,6 +936,84 @@ export function openDocumentTransport(
   };
 }
 
+export interface DocumentDraft {
+  id: string;
+  generation: string;
+  base: number;
+  intent: Extract<DocumentIntent, { action: "paint" }>;
+}
+
+async function draftStore(endpoint: DocumentEndpoint) {
+  // A shared machine can host multiple principals. Keep neither the bearer
+  // token nor plaintext project pixels in persistent browser storage.
+  const utf8 = new TextEncoder();
+  const scope = utf8.encode(JSON.stringify([endpoint.url, endpoint.document]));
+  const secret = await crypto.subtle.digest(
+    "SHA-256",
+    utf8.encode("besprited-drafts-v1/" + endpoint.token),
+  );
+  const key = await crypto.subtle.importKey("raw", secret, "AES-GCM", false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  const prefix =
+    Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new Uint8Array([...new Uint8Array(secret), ...scope]),
+        ),
+      ),
+      (n) => n.toString(16).padStart(2, "0"),
+    ).join("") + "/";
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open("besprited-drafts", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("strokes");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => resolve(open.result);
+    open.onblocked = () => reject(Error("Draft database busy"));
+  });
+  function transact<T>(
+    mode: IDBTransactionMode,
+    op: (store: IDBObjectStore) => IDBRequest<T>,
+  ): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("strokes", mode);
+      const req = op(tx.objectStore("strokes"));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+  return {
+    async put(draft: DocumentDraft) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encrypted = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: scope },
+        key,
+        utf8.encode(JSON.stringify(draft)),
+      );
+      await transact("readwrite", (s) => s.put({ iv, encrypted }, prefix + draft.id));
+    },
+    async list() {
+      const values = await transact("readonly", (s) =>
+        s.getAll(IDBKeyRange.bound(prefix, prefix + "\uffff")),
+      );
+      const drafts: DocumentDraft[] = [];
+      for (const { iv, encrypted } of values) {
+        const bytes = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv, additionalData: scope },
+          key,
+          encrypted,
+        );
+        drafts.push(JSON.parse(new TextDecoder().decode(bytes)));
+      }
+      return drafts;
+    },
+    remove: (id: string) => transact("readwrite", (s) => s.delete(prefix + id)),
+    close: () => db.close(),
+  };
+}
+
 // One subscription per iframe. The bridge serializes commits on the editor event queue.
 export async function connectSharedIframe(
   iframe: HTMLIFrameElement,
@@ -901,7 +1031,13 @@ export async function connectSharedIframe(
     iframe.inert = true;
     onError(err);
   };
-  const apply = (change: DocumentCommit) => {
+  let backlog = 0;
+  const apply = (change: DocumentCommit, replay = false) => {
+    if (closed) return;
+    if (!replay && ++backlog > 128) {
+      stop(new Error("Replica fell behind. Reopen to resync."));
+      return;
+    }
     queue = queue
       .then(async () => {
         if (closed) return;
@@ -924,25 +1060,67 @@ export async function connectSharedIframe(
           }
         }
         editor.setRevision((revision = change.revision));
+        if (!replay) --backlog;
       })
       .catch(stop);
   };
   const transport = openDocumentTransport(endpoint, apply, stop);
   const initial = await transport.ready;
+  revision = initial.snapshotRevision;
   const bytes = Uint8Array.from(atob(initial.bytes), (c) => c.charCodeAt(0)).buffer;
+  let drafts: Awaited<ReturnType<typeof draftStore>> | undefined;
+  const unavailable = () =>
+    onError(new Error("Draft storage unavailable. Download rejected strokes before closing."));
+  const restoreDrafts = async () => {
+    if (!endpoint.onDraft) return;
+    try {
+      drafts = await draftStore(endpoint);
+      for (const draft of await drafts.list()) {
+        if (draft.generation === initial.generation) {
+          const receipt = await transport.request({ action: "receipt", op: draft.id }, revision);
+          if (receipt.duplicate) {
+            await drafts.remove(draft.id);
+            continue;
+          }
+        }
+        endpoint.onDraft(draft, async () => {
+          await drafts?.remove(draft.id);
+        });
+      }
+    } catch {
+      unavailable();
+    }
+  };
   let submitted = Promise.resolve();
   function submit(intent: DocumentIntent) {
     const base = revision;
+    const id = makeUuid();
+    const draft =
+      intent.action === "paint" ? { id, base, intent, generation: initial.generation } : undefined;
+    const stored = draft && drafts ? drafts.put(draft).catch(unavailable) : undefined;
     const run = submitted.then(async () => {
+      await stored;
       if (intent.action === "paint" && intent.pixels.length > 32768)
         throw new Error("Shared strokes are limited to 32,768 changed pixels");
-      const reply = await transport.request(intent, intent.action === "paint" ? base : revision);
+      const reply = await transport.request(
+        intent,
+        intent.action === "paint" || intent.action === "structure" ? base : revision,
+        id,
+      );
+      if (draft && drafts) await drafts.remove(id).catch(unavailable);
       await queue;
       return reply;
     });
     submitted = run.then(
       () => {},
-      (e) => onError(e, intent),
+      (e) => {
+        if (draft && drafts && endpoint.onDraft) {
+          onError(e);
+          endpoint.onDraft(draft, async () => {
+            await drafts?.remove(id);
+          });
+        } else onError(e, intent);
+      },
     );
     return run;
   }
@@ -956,12 +1134,14 @@ export async function connectSharedIframe(
     },
   });
   try {
-    initial.changes.forEach(apply);
+    initial.changes.forEach((change) => apply(change, true));
+    await restoreDrafts();
     await editor.waitUntilReady();
     await queue;
     editor.setRevision(revision);
     if (closed) throw new Error("Failed to synchronize");
   } catch (e) {
+    drafts?.close();
     transport.close();
     editor.close();
     throw e;
@@ -972,6 +1152,7 @@ export async function connectSharedIframe(
     submit,
     close() {
       closed = true;
+      drafts?.close();
       transport.close();
       editor.close();
     },
@@ -1019,8 +1200,38 @@ export function networkOperations(
         if (action.steps !== 1) throw new Error("Shared undo is one transaction at a time");
         committed = (await request({ action: action.action })).revision;
         break;
+      case "structure":
+        committed = (await request(action)).revision;
+        break;
+      case "set-layer-visibility": {
+        if (action.select) throw new Error("Selection belongs to each local view");
+        const tree = await request({ action: "layers" });
+        const layers = (tree.data as DocumentJoin["meta"]).layers;
+        const matches = layers.filter((l) =>
+          action.layerPath ? l.path === action.layerPath : l.index === action.layer,
+        );
+        if (matches.length !== 1) throw new Error("Unknown or ambiguous layer");
+        committed = (
+          await request({
+            action: "structure",
+            kind: "flags",
+            index: matches[0].index,
+            visible: action.visible,
+            editable: action.editable,
+            collapsed: action.collapsed,
+            expectedRevision: tree.revision,
+          })
+        ).revision;
+        break;
+      }
       case "paint": {
         frame = action.frame ?? 0;
+        let expectedRevision = action.expectedRevision;
+        if ((action.batches ?? [action]).some((b) => b.layerPath)) {
+          const tree = await request({ action: "layers" });
+          meta = tree.data as DocumentJoin["meta"];
+          expectedRevision ??= tree.revision;
+        }
         const pixels: DocumentPixel[] = [];
         for (const b of action.batches ?? [action]) {
           const matches = meta.layers.filter((l) => l.path === b.layerPath);
@@ -1041,13 +1252,11 @@ export function networkOperations(
             frame,
             pixels,
             native: false,
-            expectedRevision: action.expectedRevision,
+            expectedRevision,
           })
         ).revision;
         break;
       }
-      default:
-        throw new Error("Unsupported shared document operation: " + action.action);
     }
     if (committed !== undefined) {
       try {
@@ -1101,7 +1310,7 @@ export async function connectDocumentIframe(
     close: () => editor.close(),
     async executeOperation(action) {
       if (
-        action.action === "paint" &&
+        (action.action === "paint" || action.action === "structure") &&
         action.expectedRevision !== undefined &&
         action.expectedRevision !== editor.getRevision()
       )

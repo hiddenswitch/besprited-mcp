@@ -40,6 +40,29 @@ export const paintBatchSchema = z.object({
 export type PaintBatch = z.infer<typeof paintBatchSchema>;
 
 export const editorActions = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("structure"),
+    kind: z.enum([
+      "add-layer",
+      "add-group",
+      "rename-layer",
+      "delete-layer",
+      "move-layer",
+      "insert-frame",
+      "delete-frame",
+      "move-frame",
+    ]),
+    index: index.optional(),
+    name: z
+      .string()
+      .min(1)
+      .max(255)
+      .regex(/^[^\x00-\x1f]+$/)
+      .optional(),
+    parent: z.number().int().min(-1).max(65535).optional(),
+    after: z.number().int().min(-1).max(65535).optional(),
+    expectedRevision: z.number().int().min(0).optional(),
+  }),
   z.object({ action: z.literal("capture") }),
   z.object({ action: z.literal("list-layers") }),
   z.object({

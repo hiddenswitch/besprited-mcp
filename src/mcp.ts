@@ -618,6 +618,36 @@ const TOOL_DESCRIPTORS = [
     },
   },
   {
+    name: "besprited_structure",
+    description:
+      "Change the layer tree or frame order atomically. Use current indices from list_layers and expectedRevision. For a layer, parent is a group (-1 for root) and after is a sibling (-1 for bottom). Frame moves use after as the destination index.",
+    inputSchema: {
+      type: "object",
+      required: ["kind", "expectedRevision"],
+      properties: {
+        kind: {
+          type: "string",
+          enum: [
+            "add-layer",
+            "add-group",
+            "rename-layer",
+            "delete-layer",
+            "move-layer",
+            "insert-frame",
+            "delete-frame",
+            "move-frame",
+          ],
+        },
+        index: { type: "integer", minimum: 0 },
+        parent: { type: "integer", minimum: -1 },
+        after: { type: "integer", minimum: -1 },
+        expectedRevision: { type: "integer", minimum: 0 },
+        name: { type: "string", minLength: 1, maxLength: 255 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "besprited_set_layer_visibility",
     description:
       "Toggle visibility, lock (editable), Timeline collapse state, or active selection on an image layer or layer group by layerPath (e.g. 'Exterior outlines' or 'Interior outlines/In - Board') or layer index, and return the updated live SDL viewport PNG.",
@@ -1743,6 +1773,7 @@ export class BespritedMcpServer {
         besprited_capture: "capture",
         besprited_list_layers: "list-layers",
         besprited_paint: "paint",
+        besprited_structure: "structure",
         besprited_set_layer_visibility: "set-layer-visibility",
         besprited_undo: "undo",
         besprited_redo: "redo",
@@ -1760,7 +1791,7 @@ export class BespritedMcpServer {
       }
 
       if (parsedAction.action === "list-layers") {
-        const tree = result.data ?? {};
+        const tree = { ...result.data, ...(result.revision !== undefined ? { revision: result.revision } : {}) };
         return {
           isError: false,
           content: [{ type: "text", text: JSON.stringify(tree, null, 2) }],
@@ -1789,6 +1820,7 @@ export class BespritedMcpServer {
         Exclude<EditorAction["action"], "list-layers" | "inspect-document">,
         string
       > = {
+        structure: `Updated document structure and saved revision ${savedRevision}.`,
         capture: result.data?.document ? "Rendered the shared document." : "Captured the live Besprited viewport.",
         paint: `Painted ${paintedCount} pixel(s)${
           parsedAction.action === "paint" && parsedAction.batches

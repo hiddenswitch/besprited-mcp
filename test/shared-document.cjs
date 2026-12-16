@@ -85,11 +85,13 @@ async function test() {
   );
   let browser, backend;
   try {
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM,
-      headless: true,
-      args: ["--use-angle=swiftshader", "--enable-webgl"],
-    });
+    browser = process.env.TEST_WEBKIT
+      ? await require("playwright-core").webkit.launch({ headless: false })
+      : await chromium.launch({
+          executablePath: process.env.CHROMIUM,
+          headless: true,
+          args: ["--use-angle=swiftshader", "--enable-webgl"],
+        });
     const pages = [];
     for (const endpoint of endpoints.slice(0, 2)) {
       const page = await browser.newPage({ viewport: { width: 800, height: 650 } });
@@ -99,11 +101,56 @@ async function test() {
         if (m.type() === "error" && !m.text().includes("404")) console.error(m.text());
       });
       await page.addInitScript(() => {
+        if (window !== top) {
+          // Probe the changed pixel on the completed WebGL draw, before
+          // compositing discards the drawing buffer. No rAF proxy.
+          for (const proto of [
+            window.WebGLRenderingContext?.prototype,
+            window.WebGL2RenderingContext?.prototype,
+          ]) {
+            if (!proto) continue;
+            const draw = proto.drawArrays;
+            proto.drawArrays = function (...args) {
+              const result = draw.apply(this, args);
+              const probe = parent.probe;
+              if (probe && !probe.at && this.canvas.id === "canvas") {
+                const pixel = new Uint8Array(4);
+                this.readPixels(
+                  probe.x,
+                  this.drawingBufferHeight - 1 - probe.y,
+                  1,
+                  1,
+                  this.RGBA,
+                  this.UNSIGNED_BYTE,
+                  pixel,
+                );
+                if (pixel.every((v, i) => v === probe.color[i]))
+                  probe.at = performance.timeOrigin + performance.now();
+              }
+              return result;
+            };
+          }
+          return;
+        }
         const Original = window.WebSocket;
         window.WebSocket = class extends Original {
           constructor(...args) {
             super(...args);
             window.lastSocket = this;
+          }
+          send(message) {
+            if (!window.halfRTT) return super.send(message);
+            setTimeout(() => super.send(message), halfRTT);
+          }
+          set onmessage(callback) {
+            super.onmessage = (event) => {
+              if (!window.halfRTT) return callback(event);
+              setTimeout(() => {
+                if (JSON.parse(event.data).type === "reply")
+                  window.lastAck = performance.timeOrigin + performance.now();
+                callback(event);
+              }, halfRTT);
+            };
           }
         };
       });
@@ -155,6 +202,16 @@ async function test() {
         pixels: [{ x: 1, y: 1, rgba: [0, 255, 0, 255] }],
       });
       if (result.revision !== 1) throw Error("Missing local acknowledgment");
+      await session.executeOperation({
+        action: "structure",
+        kind: "add-layer",
+        name: "Ink",
+        after: 0,
+        expectedRevision: 1,
+      });
+      const tree = await session.executeOperation({ action: "list-layers" });
+      if (tree.data.layers[1]?.name !== "Ink") throw Error("Local layer missing");
+      await session.executeOperation({ action: "undo", steps: 1 });
       session.close();
     }, bytes);
     await local.close();
@@ -210,10 +267,19 @@ async function test() {
     await pages[0].mouse.move(x + 20, y, { steps: 12 });
     await pages[0].mouse.up();
     await check(2);
-    const second = PNG.sync.read(
-      await pages[1].frameLocator("iframe").locator("canvas").screenshot(),
-    );
-    assert.equal(second.data.readUInt32BE(4 * (second.width * y + x + 10)), 0xffffffff);
+    await pages[1].bringToFront();
+    let visible;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const second = PNG.sync.read(
+        await pages[1].frameLocator("iframe").locator("canvas").screenshot(),
+      );
+      visible = second.data.readUInt32BE(4 * (second.width * y + x + 10));
+      if (visible === 0xffffffff) break;
+      await delay(50);
+    }
+    assert.equal(visible, 0xffffffff);
+    await pages[0].bringToFront();
+    await canvas.focus();
     await pages[0].keyboard.press("Control+z");
     await check(3);
     await pages[0].keyboard.press("Control+y");
@@ -225,6 +291,75 @@ async function test() {
       pixels: [{ x: 3, y: 4, rgba: [0, 255, 0, 255] }],
     });
     await check(5);
+    await backend.executeOperation({
+      action: "structure",
+      kind: "add-group",
+      name: "Room",
+      after: 0,
+      expectedRevision: 5,
+    });
+    await check(6);
+    await pages[0].evaluate(() =>
+      session.executeOperation({
+        action: "structure",
+        kind: "move-layer",
+        index: 0,
+        parent: 1,
+        expectedRevision: 6,
+      }),
+    );
+    await check(7);
+    await backend.executeOperation({
+      action: "set-layer-visibility",
+      layerPath: "Room",
+      visible: false,
+    });
+    await check(8);
+    for (const peer of pages) {
+      const tree = await peer.evaluate(() =>
+        session.editor.executeOperation({ action: "list-layers" }).then((r) => r.data),
+      );
+      assert.equal(tree.layers[0].parentPath, "Room");
+      assert.equal(tree.layers[0].effectiveVisible, false);
+    }
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await check(9);
+    await backend.executeOperation({
+      action: "structure",
+      kind: "insert-frame",
+      index: 1,
+      expectedRevision: 9,
+    });
+    await check(10);
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await check(11);
+    const activeFrame = (page) =>
+      page.evaluate(() =>
+        session.editor.executeOperation({ action: "list-layers" }).then((r) => r.data.activeFrame),
+      );
+    await backend.executeOperation({
+      action: "structure",
+      kind: "insert-frame",
+      index: 0,
+      expectedRevision: 11,
+    });
+    await check(12);
+    assert.equal(await activeFrame(pages[0]), 1);
+    await backend.executeOperation({
+      action: "structure",
+      kind: "move-frame",
+      index: 1,
+      after: 0,
+      expectedRevision: 12,
+    });
+    await check(13);
+    assert.equal(await activeFrame(pages[0]), 0);
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await check(14);
+    assert.equal(await activeFrame(pages[0]), 1);
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await check(15);
+    assert.equal(await activeFrame(pages[0]), 0);
     const workshop = await browser.newPage({ viewport: { width: 1024, height: 720 } });
     workshop.on("pageerror", (e) => console.error("workshop", e));
     workshop.on("console", (m) => {
@@ -248,11 +383,224 @@ async function test() {
     }
     assert.equal(await workshop.locator("iframe").count(), 2);
     assert.equal(await workshop.locator("aside").textContent(), "");
+    await workshop.click("#structure");
+    await workshop.fill('[name="titleText"]', "Private smoke layer");
+    await workshop.click("dialog button:not([type])");
+    await workshop.waitForFunction(
+      () => document.querySelector("output").textContent === "Edited revision 1",
+      null,
+      { timeout: 10000 },
+    );
+    await workshop.click("#save");
+    await workshop.waitForFunction(
+      () => document.querySelector("output").textContent === "Saved revision 1",
+      null,
+      { timeout: 10000 },
+    );
+    // A rejected optimistic stroke survives a new browser session on this profile.
+    await workshop.evaluate(async () => {
+      const session = await sessions.get("kitchen").ready;
+      try {
+        await session.submit({
+          action: "paint",
+          frame: 0,
+          native: true,
+          pixels: [[0, 1, 1, 1]],
+          expectedRevision: 0,
+        });
+      } catch (e) {
+        if (/Stale revision/.test(e.message)) return;
+        throw e;
+      }
+      throw Error("Stale paint accepted");
+    });
+    const discard = workshop.getByRole("button", { name: "Discard draft" });
+    await discard.waitFor({ timeout: 5000 });
+    await workshop.reload();
+    await workshop.fill("#key", endpoints[0].token);
+    await workshop.click("form button");
+    await discard.waitFor({ timeout: 10000 });
+    assert.ok((await workshop.locator("aside a").getAttribute("download")).startsWith("kitchen-"));
+    await discard.click();
+    await discard.waitFor({ state: "detached", timeout: 5000 });
+    const minutes = Number(process.env.SHARED_SOAK_MINUTES || 0);
+    let revision = 15;
+    const samples = Number(process.env.SHARED_LATENCY_SAMPLES || 0);
+    if (samples) {
+      await pages[1].bringToFront();
+      const image = PNG.sync.read(
+        await pages[1].frameLocator("iframe").locator("canvas").screenshot(),
+      );
+      let offset = -1;
+      for (let i = 0; i < image.data.length; i += 4)
+        if ((i / 4) % image.width > 150 && image.data.readUInt32BE(i) === 0x00ff00ff) {
+          offset = i / 4;
+          break;
+        }
+      assert.ok(offset >= 0, "Green reference pixel missing");
+      const pos = { x: offset % image.width, y: Math.floor(offset / image.width) };
+      const metrics = { ack: [], remoteDraw: [], save: [] };
+      for (const page of pages) await page.evaluate(() => (window.halfRTT = 25));
+      for (let i = 0; i < samples; i++) {
+        const color = i === samples - 1 ? [0, 255, 0, 255] : [i % 256, 173, 60, 255];
+        await pages[1].evaluate(
+          (p) => {
+            window.probe = p;
+          },
+          { ...pos, color },
+        );
+        const timing = await pages[0].evaluate(async ([r, g, b]) => {
+          const start = performance.timeOrigin + performance.now();
+          const edit = await session.submit({
+            action: "paint",
+            native: false,
+            frame: 0,
+            pixels: [[0, 1, 1, (r | (g << 8) | (b << 16) | (255 << 24)) >>> 0]],
+          });
+          return { start, ack: lastAck, rev: edit.revision };
+        }, color);
+        assert.equal(timing.rev, ++revision);
+        metrics.ack.push(timing.ack - timing.start);
+        await pages[1].waitForFunction(() => probe.at, null, { timeout: 2000 });
+        metrics.remoteDraw.push((await pages[1].evaluate(() => probe.at)) - timing.start);
+        const save = await pages[0].evaluate(async () => {
+          const start = performance.now();
+          await session.submit({ action: "save" });
+          return performance.now() - start;
+        });
+        metrics.save.push(save);
+        await check(revision);
+      }
+      for (const page of pages)
+        await page.evaluate(() => {
+          window.halfRTT = 0;
+          window.probe = null;
+        });
+      const percentiles = (values) =>
+        [50, 95, 99].map((p) =>
+          Number(
+            [...values].sort((a, b) => a - b)[Math.ceil((p * values.length) / 100) - 1].toFixed(2),
+          ),
+        );
+      console.log(
+        "50ms simulated RTT p50/p95/p99 ms",
+        Object.fromEntries(
+          Object.entries(metrics).map(([key, values]) => [key, percentiles(values)]),
+        ),
+      );
+      if (process.env.SHARED_LATENCY_REPORT)
+        fs.writeFileSync(process.env.SHARED_LATENCY_REPORT, JSON.stringify(metrics));
+      assert.ok(percentiles(metrics.remoteDraw)[1] < 150, "Slow remote WebGL draw");
+    }
+    if (minutes > 0) {
+      const started = performance.now(),
+        deadline = started + minutes * 60000;
+      const metrics = {
+        cycles: 0,
+        rev: revision,
+        reconnects: 0,
+        save: [],
+        apply: [],
+        capture: [],
+        edits: [],
+      };
+      const report = process.env.SHARED_REPORT;
+      const measure = async (key, job) => {
+        const begin = performance.now();
+        const result = await job();
+        metrics[key].push(performance.now() - begin);
+        return result;
+      };
+      let nextSave = started;
+      const indexed = await Promise.all(
+        ["kitchen", "components"].map((document) =>
+          createDocumentBackend({ ...endpoints[2], document }),
+        ),
+      );
+      try {
+        while (performance.now() < deadline) {
+          const n = metrics.cycles;
+          const tab = n % 2 ? "components" : "kitchen";
+          await workshop.click("[data-doc=" + tab + "]");
+          await workshop.waitForFunction(() => !document.querySelector("#save").disabled, null, {
+            timeout: 10000,
+          });
+          if (n % 10 === 0) {
+            await pages[1].evaluate(() => lastSocket.close());
+            metrics.reconnects++;
+          }
+          const at = performance.now();
+          const color = [n % 255, 128, 255, 255];
+          const patch = {
+            action: "paint",
+            frame: 0,
+            layer: 0,
+            pixels: [{ x: 32 + (n % 32), y: 80, rgba: color }],
+          };
+          const [receipt] = await Promise.all([
+            measure("edits", () => backend.executeOperation(patch)),
+            measure("capture", () => indexed[n % 2].executeOperation({ action: "capture" })),
+          ]);
+          assert.equal(receipt.revision, ++revision);
+          await check(revision);
+          metrics.apply.push(performance.now() - at);
+          for (const peer of pages) {
+            const bytes = await peer.evaluate(async (x) => {
+              const result = await session.editor.executeOperation({
+                action: "inspect-document",
+                query: { mode: "composite", x, y: 80, width: 1, height: 1 },
+              });
+              return [...new Uint8Array(result.rawBytes)];
+            }, patch.pixels[0].x);
+            assert.deepEqual(bytes, color);
+          }
+          if (performance.now() >= nextSave) {
+            const result = await measure("save", () =>
+              Promise.all([
+                backend.executeOperation({ action: "save" }),
+                ...indexed.map((agent) => agent.executeOperation({ action: "save" })),
+              ]),
+            );
+            assert.equal(result[0].data.saved, revision);
+            assert.ok(metrics.save.at(-1) < 4000);
+            nextSave += 30000;
+          }
+          metrics.rev = revision;
+          metrics.cycles++;
+          metrics.elapsedMs = performance.now() - started;
+          if (report) fs.writeFileSync(report, JSON.stringify(metrics));
+          if (n % 10 === 0)
+            console.log(
+              "Verified cycle",
+              n + 1,
+              "revision",
+              revision,
+              "elapsed",
+              Math.round(metrics.elapsedMs / 1000),
+            );
+          await delay(
+            Math.max(0, Math.min(deadline, started + metrics.cycles * 3000) - performance.now()),
+          );
+        }
+      } finally {
+        await Promise.all(indexed.map((agent) => agent.close()));
+      }
+      metrics.elapsedMs = performance.now() - started;
+      metrics.finished = true;
+      if (report) fs.writeFileSync(report, JSON.stringify(metrics));
+    }
     await browser.close();
     const saved = await backend.executeOperation({ action: "save" });
-    assert.equal(saved.revision, 5);
+    assert.equal(saved.revision, revision);
     const rendered = PNG.sync.read(Buffer.from(saved.png, "base64"));
     assert.equal(rendered.data.readUInt32BE((128 + 1) * 4), 0x00ff00ff);
+    const config = JSON.parse(fs.readFileSync(cfg, "utf8"));
+    const key = createHash("sha256").update(endpoints[2].token).digest("hex");
+    config.principals[key].expires = Math.floor(Date.now() / 1000) - 1;
+    fs.writeFileSync(cfg + ".new", JSON.stringify(config));
+    fs.renameSync(cfg + ".new", cfg);
+    await assert.rejects(backend.executeOperation({ action: "capture" }), /closed|offline/i);
+    await assert.rejects(createDocumentBackend(endpoints[2]), /connection closed/i);
     console.log(
       "Two independent editors, real stroke, author undo/redo reconnect and browserless MCP save passed",
     );

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -131,6 +132,7 @@ export async function launchBespritedPlaywrightHost(
   let lastSaveKind: BespritedSaveKind | undefined;
   let lastSavedPath: string | undefined;
   let conversionRequired = false;
+  let mountKey = "";
 
   const hostHtml = `<!doctype html>
 <html lang="en">
@@ -172,7 +174,7 @@ export async function launchBespritedPlaywrightHost(
     for (let i = 0; i < 28; i++) out[i] = Atomics.load(localWatchdogI32, i) >>> 0;
     return out;
   };
-  window.__mountBespritedDocument = async (base64Bytes, timeoutMs) => {
+  window.__mountBespritedDocument = async (base64Bytes, timeoutMs, key) => {
     if (activeConnection) {
       activeConnection.close();
       activeConnection = null;
@@ -215,8 +217,13 @@ export async function launchBespritedPlaywrightHost(
         } catch {}
       },
       onSave: async (event) => {
-        const b64 = await window.BespritedBridge.arrayBufferToPngBase64(event.bytes);
-        return await window.__bespritedOnSave({ kind: event.kind, base64: b64 });
+        const response = await fetch("/__checkpoint", {
+          method: "POST",
+          headers: { "X-Besprited-Mount": key, "X-Besprited-Kind": event.kind },
+          body: new Blob([event.bytes], { type: "application/octet-stream" }),
+        });
+        if (!response.ok) throw new Error("Checkpoint failed (" + response.status + ")");
+        return await response.json();
       },
     });
     await conn.waitUntilReady();
@@ -254,6 +261,45 @@ export async function launchBespritedPlaywrightHost(
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
     for (const [k, v] of Object.entries(COOP_COEP_HEADERS)) {
       res.setHeader(k, v);
+    }
+    // Transfer a Blob outside the DevTools JSON path. Bind the receiver to
+    // this mount so a late save can never overwrite the next open document.
+    if (reqUrl.pathname === "/__checkpoint" && req.method === "POST") {
+      const key = req.headers["x-besprited-mount"];
+      const kind = req.headers["x-besprited-kind"];
+      const length = Number(req.headers["content-length"]);
+      if (!mountKey || key !== mountKey || req.headers.origin !== originUrl ||
+          (kind !== "save" && kind !== "save-copy")) {
+        res.writeHead(403).end();
+        return;
+      }
+      if (!Number.isSafeInteger(length) || length < 128 || length > 512 * 1024 * 1024) {
+        res.writeHead(413).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("error", () => res.destroy());
+      req.on("end", () => {
+        const bytes = Buffer.concat(chunks);
+        if (key !== mountKey || (conversionRequired && kind !== "save-copy") ||
+            bytes.length !== length || bytes.readUInt32LE(0) !== length ||
+            bytes.readUInt16LE(4) !== 0xa5e0) {
+          res.writeHead(409).end();
+          return;
+        }
+        const dest = kind === "save-copy" ? currentCopyOutputPath : currentOutputPath;
+        try {
+          atomicWriteFileSync(dest, bytes);
+          revision += 1;
+          lastSaveKind = kind;
+          lastSavedPath = dest;
+          res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ revision }));
+        } catch {
+          res.writeHead(500).end();
+        }
+      });
+      return;
     }
     if (reqUrl.pathname === "/") {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -344,23 +390,6 @@ export async function launchBespritedPlaywrightHost(
       conversionRequired = true;
     });
 
-    await page.exposeFunction(
-      "__bespritedOnSave",
-      (payload: { kind: BespritedSaveKind; base64: string }) => {
-        const buf = Buffer.from(payload.base64, "base64");
-        if (buf.byteLength < 128 || buf.readUInt16LE(4) !== 0xa5e0) {
-          throw new Error("Unexpected saved document header (expected 0xA5E0 Aseprite magic)");
-        }
-        const dest =
-          payload.kind === "save-copy" ? currentCopyOutputPath : currentOutputPath;
-        atomicWriteFileSync(dest, buf);
-        revision += 1;
-        lastSaveKind = payload.kind;
-        lastSavedPath = dest;
-        return { revision };
-      }
-    );
-
     await page.goto(originUrl, { waitUntil: "domcontentloaded" });
 
     const mirrorCapture = (pngBase64: string) => {
@@ -381,6 +410,7 @@ export async function launchBespritedPlaywrightHost(
       if (bytes.byteLength < 128 || bytes.readUInt16LE(4) !== 0xa5e0) {
         throw new Error(`Expected a valid .ase/.aseprite file at ${resolvedInput}`);
       }
+      mountKey = randomBytes(32).toString("hex");
       currentFilePath = resolvedInput;
       currentOutputPath = path.resolve(outputPath ?? resolvedInput);
       currentCopyOutputPath = path.resolve(
@@ -394,13 +424,13 @@ export async function launchBespritedPlaywrightHost(
       lastSavedPath = undefined;
 
       await page.evaluate(
-        ([b64, timeoutMs]) =>
+        ([b64, timeoutMs, key]) =>
           (
             window as unknown as {
-              __mountBespritedDocument: (b: string, t: number) => Promise<void>;
+              __mountBespritedDocument: (b: string, t: number, k: string) => Promise<void>;
             }
-          ).__mountBespritedDocument(b64 as string, timeoutMs as number),
-        [bytes.toString("base64"), operationTimeoutMs]
+          ).__mountBespritedDocument(b64 as string, timeoutMs as number, key as string),
+        [bytes.toString("base64"), operationTimeoutMs, mountKey]
       );
 
       // Wait deterministically until Besprited's UI thread activates /tmp/project.aseprite
@@ -552,7 +582,7 @@ export async function launchBespritedPlaywrightHost(
       const validated = parseEditorAction(action);
       const task = opQueue.then(async () => {
         if (
-          validated.action === "paint" &&
+          (validated.action === "paint" || validated.action === "structure") &&
           validated.expectedRevision !== undefined &&
           validated.expectedRevision !== revision
         ) {

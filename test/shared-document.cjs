@@ -264,17 +264,21 @@ async function test() {
     });
     assert.deepEqual([...Buffer.from(crop.rawBase64, "base64")], [0, 255, 0, 255]);
     const canvas = pages[0].frameLocator("iframe").locator("canvas");
-    const screenshot = PNG.sync.read(await canvas.screenshot());
-    let start = -1;
-    for (let i = 0; i < screenshot.data.length; i += 4)
-      if ((i / 4) % screenshot.width > 180 && screenshot.data.readUInt32BE(i) === 0x8b183aff) {
-        start = i / 4;
-        break;
-      }
+    let screenshot, start = -1;
+    await pages[0].bringToFront();
+    for (let attempt = 0; attempt < 25; attempt++) {
+      screenshot = PNG.sync.read(await canvas.screenshot());
+      for (let i = 0; i < screenshot.data.length; i += 4)
+        if ((i / 4) % screenshot.width > 180 && screenshot.data.readUInt32BE(i) === 0x8b183aff) {
+          start = i / 4;
+          break;
+        }
+      if (start >= 0) break;
+      await delay(50);
+    }
     assert.ok(start >= 0);
     const x = (start % screenshot.width) + 20,
       y = Math.floor(start / screenshot.width) + 40;
-    await pages[0].bringToFront();
     await canvas.focus();
     await delay(150);
     await pages[0].mouse.move(x, y);
@@ -564,6 +568,109 @@ async function test() {
       if (process.env.SHARED_LATENCY_REPORT)
         fs.writeFileSync(process.env.SHARED_LATENCY_REPORT, JSON.stringify(metrics));
       assert.ok(percentiles(metrics.remoteDraw)[1] < 150, "Slow remote WebGL draw");
+    }
+    if (process.env.SHARED_FREEZE_SECONDS) {
+      const seconds = Number(process.env.SHARED_FREEZE_SECONDS);
+      assert.ok(seconds > Number(process.env.SHARED_SESSION_SECONDS || 900));
+      const profile = path.join(root, "suspension");
+      const chrome = spawn(process.env.CHROMIUM || chromium.executablePath(), [
+        `--user-data-dir=${profile}`,
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--use-angle=swiftshader",
+        "about:blank",
+      ], { stdio: "ignore" });
+      const exited = new Promise((resolve) => {
+        chrome.once("exit", resolve);
+        chrome.once("error", resolve);
+      });
+      let isolated;
+      try {
+        // Playwright's default focus emulation prevents Chrome from freezing.
+        const info = path.join(profile, "DevToolsActivePort");
+        for (let n = 0; n < 100 && !fs.existsSync(info); n++) await delay(100);
+        const [port, socket] = fs.readFileSync(info, "utf8").split("\n");
+        isolated = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${socket}`, {
+          noDefaults: true,
+        });
+        const [context] = isolated.contexts();
+        const page = await context.newPage();
+        await page.addInitScript(() => {
+          const Original = window.WebSocket;
+          window.WebSocket = class extends Original {
+            constructor(...args) {
+              super(...args);
+              window.lastSocket = this;
+            }
+          };
+        });
+        await page.goto(origin);
+        await page.evaluate(async (endpoint) => {
+          window.session = await exports.connectDocumentIframe(document.querySelector("iframe"), {
+            transport: "network",
+            endpoint,
+          });
+          await session.editor.executeOperation({ action: "list-layers" });
+        }, endpoints[0]);
+        const cdp = await page.context().newCDPSession(page);
+        await page.evaluate(() => {
+          window.beforeFreeze = lastSocket;
+          window.lifecycle = [];
+          for (const event of ["freeze", "resume"])
+            document.addEventListener(event, () => lifecycle.push(event), { once: true });
+        });
+        const cover = await context.newPage();
+        await cover.bringToFront();
+        await page.waitForFunction(() => document.hidden, null, { polling: 50, timeout: 5000 });
+        const started = performance.now();
+        await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+        try {
+          console.log("Freezing Chrome for", seconds, "seconds at revision", revision);
+          for (const red of [11, 22]) {
+            if (red === 22) await delay(seconds * 1000);
+            const edit = await backend.executeOperation({
+              action: "paint",
+              layer: 0,
+              frame: 0,
+              pixels: [{ x: 54, y: 53, rgba: [red, 41, 74, 255] }],
+            });
+            assert.equal(edit.revision, ++revision);
+            await check(revision);
+          }
+        } finally {
+          await cdp.send("Page.setWebLifecycleState", { state: "active" });
+          await cdp.detach();
+        }
+        await page.bringToFront();
+        await page.waitForFunction((r) => session.editor.getRevision() === r, revision, {
+          timeout: 10000,
+        });
+        const result = await page.evaluate(async () => {
+          const saved = await session.submit({ action: "save" });
+          const pixel = await session.editor.executeOperation({
+            action: "inspect-document",
+            query: { mode: "composite", x: 54, y: 53, width: 1, height: 1 },
+          });
+          return {
+            lifecycle,
+            renewed: beforeFreeze !== lastSocket,
+            saved: saved.saved,
+            rgba: [...new Uint8Array(pixel.rawBytes)],
+          };
+        });
+        assert.deepEqual(result, {
+          lifecycle: ["freeze", "resume"],
+          renewed: true,
+          saved: revision,
+          rgba: [22, 41, 74, 255],
+        });
+        console.log("Resumed Chrome after", Math.round(performance.now() - started), "ms", result);
+      } finally {
+        await isolated?.close();
+        chrome.kill();
+        await exited;
+      }
     }
     if (process.env.SHARED_LONG_RESUME) {
       // Hold one peer offline for more changes than the live message limit.

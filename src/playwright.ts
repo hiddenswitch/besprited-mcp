@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createCheckpointUploader } from "./checkpoint";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
@@ -76,9 +77,19 @@ function deriveConvertedCopyPath(targetPath: string): string {
 
 function atomicWriteFileSync(targetPath: string, bytes: Buffer): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  const temp = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(temp, bytes);
-  fs.renameSync(temp, targetPath);
+  const temp = `${targetPath}.tmp.${randomBytes(12).toString("hex")}`;
+  const fd = fs.openSync(temp, "wx");
+  try {
+    try {
+      fs.writeFileSync(fd, bytes);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, targetPath);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -143,6 +154,7 @@ export async function launchBespritedPlaywrightHost(
 <script src="/__besprited_host_bridge.js"></script>
 <script>
   window.addEventListener("contextmenu", (e) => e.preventDefault(), { capture: true });
+  const upload = (${createCheckpointUploader.toString()})();
   let activeConnection = null;
   let activeFrame = null;
   let localWatchdogI32 = null;
@@ -216,15 +228,7 @@ export async function launchBespritedPlaywrightHost(
           if (watchdogWorker) watchdogWorker.postMessage({ sharedBuffer, byteOffset });
         } catch {}
       },
-      onSave: async (event) => {
-        const response = await fetch("/__checkpoint", {
-          method: "POST",
-          headers: { "X-Besprited-Mount": key, "X-Besprited-Kind": event.kind },
-          body: new Blob([event.bytes], { type: "application/octet-stream" }),
-        });
-        if (!response.ok) throw new Error("Checkpoint failed (" + response.status + ")");
-        return await response.json();
-      },
+      onSave: (event) => upload(key, event),
     });
     await conn.waitUntilReady();
     if (openError) throw new Error(openError);

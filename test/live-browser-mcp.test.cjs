@@ -309,3 +309,50 @@ test(
     }
   }
 );
+
+test("Large checkpoints keep the disk barrier and recover from a rejected write", { timeout: 60000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-upload-"));
+  let host;
+  try {
+    const png = new PNG({ width: 384, height: 384 });
+    let n = 127;
+    for (let i = 0; i < png.data.length; i++) {
+      n = (Math.imul(1664525, n) + 1013904223) >>> 0;
+      png.data[i] = i % 4 === 3 ? 255 : n >>> 24;
+    }
+    const source = path.join(tmp, "source.aseprite");
+    const output = path.join(tmp, "saved.aseprite");
+    const seed = path.join(tmp, "seed.png");
+    fs.writeFileSync(seed, PNG.sync.write(png));
+    execFileSync(ASEPRITE_BIN, ["-b", seed, "--save-as", source]);
+    const original = fs.readFileSync(source);
+    assert.ok(original.length > 262144);
+    host = await pkg.launchBespritedPlaywrightHost({
+      filePath: source, outputPath: output, bespritedDir: BESPRITED_DIR,
+      headless: true, executablePath: CHROME_BIN,
+    });
+    const uploads = [];
+    host.getPage().on("worker", worker => {
+      uploads.push(worker.evaluate(() => self.name));
+    });
+    // Make the atomic rename fail after the server receives the entire upload.
+    fs.mkdirSync(output);
+    await assert.rejects(host.executeOperation({ action: "save" }), /save|checkpoint/i);
+    assert.equal(host.getStatus().revision, 0);
+    assert.ok(fs.statSync(output).isDirectory());
+    fs.rmdirSync(output);
+    assert.ok(!fs.readdirSync(tmp).some(file => file.startsWith("saved.aseprite.tmp.")));
+    assert.ok((await Promise.all(uploads)).includes("besprited-checkpoint"));
+    for (const revision of [1, 2]) {
+      const result = await host.executeOperation({ action: "save" });
+      assert.equal(result.revision, revision);
+      assert.equal(host.getStatus().revision, revision);
+      const saved = readAsepriteFlattenedPng(output, tmp, "reopened-" + revision);
+      assert.deepEqual(saved.data, png.data);
+    }
+    assert.deepEqual(fs.readFileSync(source), original);
+  } finally {
+    await host?.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

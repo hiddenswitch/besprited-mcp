@@ -144,6 +144,11 @@ async function test() {
             window.lastSocket = this;
           }
           send(message) {
+            if (!window.droppedJoin) {
+              window.droppedJoin = true;
+              this.close();
+              return;
+            }
             if (!window.halfRTT) return super.send(message);
             setTimeout(() => super.send(message), halfRTT);
           }
@@ -170,6 +175,7 @@ async function test() {
             errors.push(err.message);
           },
         });
+        if (!window.droppedJoin) throw Error("Expected a dropped initial join");
         await session.editor.executeOperation({ action: "list-layers" });
       }, endpoint);
     }

@@ -917,7 +917,10 @@ export function openDocumentTransport(
         endpoint.onConnection?.("offline");
         connected = false;
         if (closed) return;
-        if (!generation || event.code === 1008 || attempts >= 5) {
+        // A second Safari tab can lose its first socket while WASM loads.
+        // Retry transient joins only. Policy and protocol failures are final.
+        const transientJoin = [1005, 1006, 1012, 1013].includes(event.code);
+        if (event.code === 1008 || (generation ? attempts >= 5 : !transientJoin || attempts >= 2)) {
           close(new Error("Document connection closed. Reopen to resync."));
           return;
         }

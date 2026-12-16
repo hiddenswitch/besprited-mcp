@@ -170,15 +170,7 @@ async function test() {
             errors.push(err.message);
           },
         });
-        for (let i = 0; i < 80; i++) {
-          try {
-            await session.editor.executeOperation({ action: "list-layers" });
-            return;
-          } catch {
-            await new Promise((r) => setTimeout(r, 100));
-          }
-        }
-        throw Error("open failed");
+        await session.editor.executeOperation({ action: "list-layers" });
       }, endpoint);
     }
     const local = await browser.newPage();
@@ -200,14 +192,6 @@ async function test() {
           },
         },
       });
-      for (let i = 0; i < 80; i++) {
-        try {
-          await session.executeOperation({ action: "list-layers" });
-          break;
-        } catch {
-          await new Promise((r) => setTimeout(r, 100));
-        }
-      }
       const result = await session.executeOperation({
         action: "paint",
         layer: 0,

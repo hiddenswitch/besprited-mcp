@@ -1034,6 +1034,24 @@ async function draftStore(endpoint: DocumentEndpoint) {
   };
 }
 
+// The port handshake only queues the ASE open. Resolve a document connection
+// once the native editor can actually service the first operation.
+async function withActiveDocument(
+  editor: BespritedIframeConnection,
+  command: EditorAction | EditorCommand,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await editor.executeOperation(command);
+      return;
+    } catch (e) {
+      if (attempt >= 500 || !/Document busy|Activate the project|not open yet/.test(String(e)))
+        throw e;
+      await waitMs(20);
+    }
+  }
+}
+
 // One subscription per iframe. The bridge serializes commits on the editor event queue.
 export async function connectSharedIframe(
   iframe: HTMLIFrameElement,
@@ -1055,19 +1073,10 @@ export async function connectSharedIframe(
     if (closed) return;
     if (change.revision !== revision + 1)
       throw new Error("Missing document revision. Reopen to resync.");
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await editor.executeOperation({
-          action: "apply-commit",
-          body: change.body,
-        } as unknown as EditorCommand);
-        break;
-      } catch (e) {
-        if (attempt >= 500 || !/Document busy|Activate the project|not open yet/.test(String(e)))
-          throw e;
-        await waitMs(20);
-      }
-    }
+    await withActiveDocument(editor, {
+      action: "apply-commit",
+      body: change.body,
+    } as unknown as EditorCommand);
     editor.setRevision((revision = change.revision));
   };
   // Backpressure is applied at the bounded socket inbox. Reconnect can replay
@@ -1166,6 +1175,7 @@ export async function connectSharedIframe(
   try {
     queue = queue
       .then(async () => {
+        await withActiveDocument(editor, { action: "list-layers" });
         for (const change of initial.changes) {
           if (closed) return;
           await applyOne(change);
@@ -1343,6 +1353,7 @@ export async function connectDocumentIframe(
   const editor = connectBespritedIframe(iframe, options.options);
   try {
     await editor.waitUntilReady();
+    await withActiveDocument(editor, { action: "list-layers" });
   } catch (e) {
     editor.close();
     throw e;

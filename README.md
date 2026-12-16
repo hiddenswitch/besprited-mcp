@@ -107,3 +107,21 @@ Configure `.mcp.json` to attach to `./bridge.sock`:
   `launchBespritedPlaywrightHost`, `callBespritedUnixSocket`
 - `@hiddenswitch/besprited-mcp/mcp`:
   `BespritedMcpServer`, `BespritedMcpStdioTransport`, `createSocketMcpBackend`
+
+## Shared documents pilot
+
+Use a matching Besprited source build and follow its server/README.md for private setup. In Node with global WebSocket support, set BESPRITED_DOCUMENT_URL to ws://127.0.0.1:18792/documents or a trusted WSS URL, BESPRITED_DOCUMENT_ID to kitchen or components, and BESPRITED_DOCUMENT_TOKEN to a dedicated agent secret. Run `node dist/cli.js mcp`. This mode takes precedence over the Playwright and socket backends. Each process is scoped to one document. Give the agent read, edit and export rights for automatic save after paint or undo. Capture returns the document composite. The committed, saved and rendered revisions can differ when another peer edits concurrently.
+
+Browser hosts call `connectDocumentIframe` with the same operation interface in both modes.
+
+```ts
+const session = await connectDocumentIframe(iframe, shared
+  ? { transport: "network", endpoint: { url, document: documentId, token }, onError }
+  : { transport: "in-process", options: { initial, onSave } });
+const layers = await session.executeOperation({ action: "list-layers" });
+session.close();
+```
+
+Use the session for writes. Its editor property accesses the local view. Standalone revisions come from the host save callback. Shared revisions count accepted mutations. Shared paint requires an explicit layer index or unique path. Shared undo and redo operate one transaction at a time.
+
+To run the integration test, build with npm run build in a private checkout, activate the server Python environment and set absolute paths for TMPDIR, BESPRITED_DIR (web bundle), DOCUMENT_HOST (server/documents.py), DOCUMENT_WORKER (native executable), ASEPRITE and CHROMIUM. Optionally set TEST_BOARD and TEST_COMPONENTS to private project copies. Run `node test/shared-document.cjs`. The test uses a disposable workspace and loopback port 28792, overridable with TEST_DOCUMENT_PORT.

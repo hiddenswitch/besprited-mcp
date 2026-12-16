@@ -1784,18 +1784,19 @@ export class BespritedMcpServer {
             : (parsedAction.pixels?.length ?? 0)
           : 0;
 
+      const savedRevision = result.data?.saved ?? result.revision ?? "latest";
       const summaryByAction: Record<
         Exclude<EditorAction["action"], "list-layers" | "inspect-document">,
         string
       > = {
-        capture: "Captured the live Besprited viewport.",
+        capture: result.data?.document ? "Rendered the shared document." : "Captured the live Besprited viewport.",
         paint: `Painted ${paintedCount} pixel(s)${
           parsedAction.action === "paint" && parsedAction.batches
             ? ` across ${parsedAction.batches.length} layer batch(es)`
             : parsedAction.action === "paint" && parsedAction.layerPath
               ? ` on '${parsedAction.layerPath}'`
               : ""
-        } and saved revision ${result.revision ?? "latest"}.`,
+        } and saved revision ${savedRevision}.`,
         "set-layer-visibility": `Updated layer/group properties${
           parsedAction.action === "set-layer-visibility" && parsedAction.layerPath
             ? ` for '${parsedAction.layerPath}'`
@@ -1803,11 +1804,11 @@ export class BespritedMcpServer {
         }.`,
         undo: `Undid ${
           parsedAction.action === "undo" ? parsedAction.steps : 1
-        } transactional step(s) and saved revision ${result.revision ?? "latest"}.`,
+        } transactional step(s) and saved revision ${savedRevision}.`,
         redo: `Redid ${
           parsedAction.action === "redo" ? parsedAction.steps : 1
-        } transactional step(s) and saved revision ${result.revision ?? "latest"}.`,
-        save: `Saved Besprited document revision ${result.revision ?? "latest"}.`,
+        } transactional step(s) and saved revision ${savedRevision}.`,
+        save: `Saved Besprited document revision ${savedRevision}.`,
       };
 
       return {

@@ -6,3 +6,4 @@ export * from "./install";
 export * from "./watchdog";
 export * from "./playwright";
 export * from "./mcp";
+export * from "./document-backend";

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createDocumentBackend } from "./document-backend";
 import path from "node:path";
 import {
   type BespritedMcpBackend,
@@ -209,7 +210,13 @@ function createManagedPlaywrightBackend(opts: ParsedCliArgs): BespritedMcpBacken
 }
 
 async function runMcpStdio(opts: ParsedCliArgs): Promise<void> {
-  const backend = opts.socketPath
+  const backend = process.env.BESPRITED_DOCUMENT_URL
+    ? await createDocumentBackend({
+        url: process.env.BESPRITED_DOCUMENT_URL,
+        document: process.env.BESPRITED_DOCUMENT_ID ?? "",
+        token: process.env.BESPRITED_DOCUMENT_TOKEN ?? "",
+      })
+    : opts.socketPath
     ? createSocketMcpBackend(opts.socketPath, { captureMirrorPath: opts.mirrorPath })
     : createManagedPlaywrightBackend(opts);
 

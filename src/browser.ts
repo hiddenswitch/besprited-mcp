@@ -16,6 +16,7 @@ export interface BespritedSaveOutcome {
 }
 
 export interface ConnectBespritedIframeOptions {
+  onDocumentIntent?: (intent: DocumentIntent | { action: "unsupported" }) => void;
   initial: ArrayBuffer;
   origin?: string;
   operationTimeoutMs?: number;
@@ -254,9 +255,17 @@ export function connectBespritedIframe(
     const data = event.data;
     if (!data || typeof data !== "object") return;
 
+    if (data.type === "document-intent" && options.onDocumentIntent) {
+      options.onDocumentIntent(data.intent);
+      return;
+    }
     if (data.type === "ready") {
+      if (options.onDocumentIntent && data.documentProtocol !== 1) {
+        rejectReady(new Error("This editor bundle does not support shared documents"));
+        return;
+      }
       const bytes = options.initial.slice(0);
-      port.postMessage({ type: "open", bytes }, [bytes]);
+      port.postMessage({ type: "open", bytes, ...(options.onDocumentIntent ? { shared: true } : {}) }, [bytes]);
       isReady = true;
       options.onReady?.();
       resolveReady();
@@ -708,6 +717,402 @@ export function connectPollingEditorSession<TRef extends { project: string }>(
         window.removeEventListener("pagehide", leave);
       }
       leave();
+    },
+  };
+}
+
+export type DocumentPixel = [layer: number, x: number, y: number, color: number];
+export type DocumentIntent =
+  | { action: "layers" }
+  | {
+      action: "paint";
+      frame: number;
+      pixels: DocumentPixel[];
+      native: boolean;
+      expectedRevision?: number;
+    }
+  | { action: "undo" | "redo" | "save" | "status" }
+  | { action: "inspect"; query: Record<string, unknown> }
+  | { action: "render"; frame: number };
+export interface DocumentEndpoint {
+  url: string;
+  document: string;
+  token: string;
+}
+interface DocumentCommit {
+  revision: number;
+  op: string;
+  body: string;
+}
+interface DocumentJoin {
+  generation: string;
+  revision: number;
+  meta: { layers: { index: number; path: string }[]; [key: string]: unknown };
+  bytes: string;
+  changes: DocumentCommit[];
+}
+interface DocumentReply {
+  rawBase64?: string;
+  data?: Record<string, unknown>;
+  revision: number;
+  saved?: number;
+  png?: string;
+  duplicate?: boolean;
+}
+
+export function openDocumentTransport(
+  endpoint: DocumentEndpoint,
+  onChange: (change: DocumentCommit) => void,
+  onDisconnect: (error: Error) => void,
+) {
+  const url = new URL(endpoint.url);
+  if (
+    url.protocol !== "wss:" &&
+    !(url.protocol === "ws:" && ["localhost", "127.0.0.1"].includes(url.hostname))
+  )
+    throw new Error("Remote documents require WSS");
+  let generation = "";
+  let cursor = 0;
+  let closed = false;
+  let connected = false;
+  let attempts = 0;
+  let socket: WebSocket;
+  const pending = new Map<
+    string,
+    { wire: string; resolve: (reply: DocumentReply) => void; reject: (err: Error) => void }
+  >();
+  let resolveJoin: (j: DocumentJoin) => void;
+  let rejectJoin: (err: Error) => void;
+  const ready = new Promise<DocumentJoin>((resolve, reject) => {
+    resolveJoin = resolve;
+    rejectJoin = reject;
+  });
+  function close(error?: Error) {
+    if (closed) return;
+    closed = true;
+    connected = false;
+    socket.close();
+    const cause = error ?? new Error("Document closed");
+    rejectJoin(cause);
+    pending.forEach((p) => p.reject(cause));
+    pending.clear();
+    if (error && generation) onDisconnect(error);
+  }
+  function change(event: DocumentCommit) {
+    if (event.revision !== cursor + 1) throw new Error("Non-contiguous document changes");
+    cursor = event.revision;
+    onChange(event);
+  }
+  function connect() {
+    if (closed) return;
+    const ws = (socket = new WebSocket(url));
+    const timer = setTimeout(() => ws.close(), 15000);
+    ws.onopen = () =>
+      ws.send(
+        JSON.stringify({
+          version: 1,
+          document: endpoint.document,
+          token: endpoint.token,
+          resume: generation ? { generation, revision: cursor } : undefined,
+        }),
+      );
+    ws.onmessage = (event) => {
+      if (closed) return;
+      try {
+        const data = JSON.parse(event.data);
+        if (data.type === "joined" && !connected) {
+          clearTimeout(timer);
+          if (generation) {
+            if (generation !== data.generation) throw new Error("Shared document replaced");
+            data.changes.forEach(change);
+            if (cursor !== data.revision) throw new Error("Incomplete replay");
+          } else {
+            generation = data.generation;
+            cursor = data.revision;
+            resolveJoin(data);
+          }
+          connected = true;
+          attempts = 0;
+          // Operation IDs and base revisions survive lost acknowledgements.
+          pending.forEach((p) => ws.send(p.wire));
+        } else if (data.type === "commit" && connected) change(data);
+        else if (data.type === "reply") {
+          const p = pending.get(data.id);
+          pending.delete(data.id);
+          if (data.error) p?.reject(new Error(data.error));
+          else p?.resolve(data);
+        } else throw new Error("Unexpected document message");
+      } catch (e) {
+        close(e as Error);
+      }
+    };
+    ws.onclose = (event) => {
+      clearTimeout(timer);
+      connected = false;
+      if (closed) return;
+      if (!generation || event.code === 1008 || attempts >= 5) {
+        close(new Error("Document connection closed. Reopen to resync."));
+        return;
+      }
+      setTimeout(connect, 250 * 2 ** attempts++);
+    };
+  }
+  connect();
+  return {
+    ready,
+    request(intent: DocumentIntent, base: number, id = makeUuid()): Promise<DocumentReply> {
+      return new Promise((resolve, reject) => {
+        if (closed || !connected || socket.readyState !== WebSocket.OPEN || pending.has(id))
+          return reject(new Error("Document offline"));
+        const wire = JSON.stringify({ ...intent, id, base, generation });
+        const timeout = setTimeout(() => close(new Error("Document response timed out")), 30000);
+        pending.set(id, {
+          wire,
+          resolve: (r) => {
+            clearTimeout(timeout);
+            resolve(r);
+          },
+          reject: (e) => {
+            clearTimeout(timeout);
+            reject(e);
+          },
+        });
+        socket.send(wire);
+      });
+    },
+    close: () => close(),
+  };
+}
+
+// One subscription per iframe. The bridge serializes commits on the editor event queue.
+export async function connectSharedIframe(
+  iframe: HTMLIFrameElement,
+  endpoint: DocumentEndpoint,
+  onError: (error: Error, draft?: DocumentIntent) => void,
+) {
+  let revision = 0;
+  let closed = false;
+  let queue = Promise.resolve();
+  let editor: BespritedIframeConnection;
+  const stop = (err: Error) => {
+    if (closed) return;
+    closed = true;
+    transport.close();
+    iframe.inert = true;
+    onError(err);
+  };
+  const apply = (change: DocumentCommit) => {
+    queue = queue
+      .then(async () => {
+        if (closed) return;
+        if (change.revision !== revision + 1)
+          throw new Error("Missing document revision. Reopen to resync.");
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await editor.executeOperation({
+              action: "apply-commit",
+              body: change.body,
+            } as unknown as EditorCommand);
+            break;
+          } catch (e) {
+            if (
+              attempt >= 500 ||
+              !/Document busy|Activate the project|not open yet/.test(String(e))
+            )
+              throw e;
+            await waitMs(20);
+          }
+        }
+        editor.setRevision((revision = change.revision));
+      })
+      .catch(stop);
+  };
+  const transport = openDocumentTransport(endpoint, apply, stop);
+  const initial = await transport.ready;
+  const bytes = Uint8Array.from(atob(initial.bytes), (c) => c.charCodeAt(0)).buffer;
+  let submitted = Promise.resolve();
+  function submit(intent: DocumentIntent) {
+    const base = revision;
+    const run = submitted.then(async () => {
+      if (intent.action === "paint" && intent.pixels.length > 32768)
+        throw new Error("Shared strokes are limited to 32,768 changed pixels");
+      const reply = await transport.request(intent, intent.action === "paint" ? base : revision);
+      await queue;
+      return reply;
+    });
+    submitted = run.then(
+      () => {},
+      (e) => onError(e, intent),
+    );
+    return run;
+  }
+  editor = connectBespritedIframe(iframe, {
+    initial: bytes,
+    onOpenFailed: (message) => stop(new Error(message)),
+    onDocumentIntent: (intent) => {
+      if (intent.action === "unsupported")
+        onError(new Error("This tool is unavailable in a shared document"));
+      else void submit(intent);
+    },
+  });
+  try {
+    initial.changes.forEach(apply);
+    await editor.waitUntilReady();
+    await queue;
+    editor.setRevision(revision);
+    if (closed) throw new Error("Failed to synchronize");
+  } catch (e) {
+    transport.close();
+    editor.close();
+    throw e;
+  }
+  return {
+    editor,
+    executeOperation: networkOperations(endpoint, initial.meta, submit),
+    submit,
+    close() {
+      closed = true;
+      transport.close();
+      editor.close();
+    },
+  };
+}
+
+type DocumentOperation = (action: EditorAction) => Promise<{
+  png: string;
+  rawBase64?: string;
+  data?: Record<string, unknown>;
+  revision?: number;
+}>;
+
+// Use the same action API for a local iframe, a subscribed replica and headless MCP.
+export function networkOperations(
+  endpoint: DocumentEndpoint,
+  meta: DocumentJoin["meta"],
+  request: (intent: DocumentIntent) => Promise<DocumentReply>,
+): DocumentOperation {
+  return async (action) => {
+    let frame = 0;
+    let committed: number | undefined;
+    let saved: number | undefined;
+    switch (action.action) {
+      case "list-layers": {
+        const reply = await request({ action: "layers" });
+        return { png: "", data: reply.data, revision: reply.revision };
+      }
+      case "inspect-document": {
+        const reply = await request({ action: "inspect", query: action.query });
+        return {
+          png: "",
+          data: reply.data,
+          rawBase64: reply.rawBase64,
+          revision: reply.revision,
+        };
+      }
+      case "capture":
+        break;
+      case "save":
+        saved = (await request(action)).saved;
+        break;
+      case "undo":
+      case "redo":
+        if (action.steps !== 1) throw new Error("Shared undo is one transaction at a time");
+        committed = (await request({ action: action.action })).revision;
+        break;
+      case "paint": {
+        frame = action.frame ?? 0;
+        const pixels: DocumentPixel[] = [];
+        for (const b of action.batches ?? [action]) {
+          const matches = meta.layers.filter((l) => l.path === b.layerPath);
+          if (b.layerPath && matches.length !== 1)
+            throw new Error("Unknown or ambiguous layer path");
+          const layer = b.layerPath ? matches[0].index : b.layer;
+          if (layer === undefined) throw new Error("Specify a shared document layer");
+          for (const {
+            x,
+            y,
+            rgba: [r, g, blue, a],
+          } of b.pixels ?? [])
+            pixels.push([layer, x, y, (r | (g << 8) | (blue << 16) | (a << 24)) >>> 0]);
+        }
+        committed = (
+          await request({
+            action: "paint",
+            frame,
+            pixels,
+            native: false,
+            expectedRevision: action.expectedRevision,
+          })
+        ).revision;
+        break;
+      }
+      default:
+        throw new Error("Unsupported shared document operation: " + action.action);
+    }
+    if (committed !== undefined) {
+      try {
+        saved = (await request({ action: "save" })).saved;
+      } catch (e) {
+        throw new Error(
+          "Edit committed at revision " + committed + ". Retry save only. " + String(e),
+        );
+      }
+    }
+    let rendered: DocumentReply;
+    try {
+      rendered = await request({ action: "render", frame });
+    } catch (error) {
+      if (saved === undefined) throw error;
+      throw new Error(`Saved revision ${saved}. Retry capture only. ${String(error)}`);
+    }
+    return {
+      png: rendered.png!,
+      revision: rendered.revision,
+      data: { committed, saved, document: endpoint.document },
+    };
+  };
+}
+
+export async function connectDocumentIframe(
+  iframe: HTMLIFrameElement,
+  options:
+    | { transport: "in-process"; options: Omit<ConnectBespritedIframeOptions, "onDocumentIntent"> }
+    | {
+        transport: "network";
+        endpoint: DocumentEndpoint;
+        onError: (error: Error, draft?: DocumentIntent) => void;
+      },
+): Promise<{
+  editor: BespritedIframeConnection;
+  executeOperation: DocumentOperation;
+  close(): void;
+}> {
+  if (options.transport === "network")
+    return connectSharedIframe(iframe, options.endpoint, options.onError);
+  const editor = connectBespritedIframe(iframe, options.options);
+  try {
+    await editor.waitUntilReady();
+  } catch (e) {
+    editor.close();
+    throw e;
+  }
+  return {
+    editor,
+    close: () => editor.close(),
+    async executeOperation(action) {
+      if (
+        action.action === "paint" &&
+        action.expectedRevision !== undefined &&
+        action.expectedRevision !== editor.getRevision()
+      )
+        throw new Error("Stale revision");
+      const result = await editor.executeOperation(action);
+      return {
+        png: result.png,
+        revision: result.revision,
+        data: result.data,
+        rawBase64: result.rawBytes ? await arrayBufferToPngBase64(result.rawBytes) : undefined,
+      };
     },
   };
 }

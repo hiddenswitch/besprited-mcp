@@ -1,0 +1,467 @@
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { PassThrough } = require("node:stream");
+const { test } = require("node:test");
+const { MessageChannel } = require("node:worker_threads");
+
+const pkg = require("../dist/index.js");
+
+test("editorActions validates capture, paint, undo, redo, save and shorthand pixels", () => {
+  assert.deepEqual(pkg.parseEditorAction({ action: "capture" }), { action: "capture" });
+  assert.deepEqual(pkg.parseEditorAction({ action: "save" }), { action: "save" });
+  assert.deepEqual(pkg.parseEditorAction({ action: "undo" }), { action: "undo", steps: 1 });
+  assert.deepEqual(pkg.parseEditorAction({ action: "undo", steps: 3 }), { action: "undo", steps: 3 });
+  assert.deepEqual(pkg.parseEditorAction({ action: "redo", steps: 2 }), { action: "redo", steps: 2 });
+
+  const canonical = pkg.parseEditorAction({
+    action: "paint",
+    frame: 0,
+    layer: 1,
+    layerPath: "Interior outlines/In - Board",
+    pixels: [{ x: 8, y: 6, rgba: [255, 230, 153, 255] }],
+  });
+  assert.equal(canonical.action, "paint");
+  assert.equal(canonical.layerPath, "Interior outlines/In - Board");
+  assert.equal(canonical.pixels.length, 1);
+
+  assert.deepEqual(pkg.parseEditorAction({ action: "list-layers" }), { action: "list-layers" });
+  assert.deepEqual(
+    pkg.parseEditorAction({
+      action: "set-layer-visibility",
+      layerPath: "Exterior outlines",
+      visible: false,
+      collapsed: true,
+    }),
+    {
+      action: "set-layer-visibility",
+      layerPath: "Exterior outlines",
+      visible: false,
+      collapsed: true,
+    }
+  );
+  assert.throws(() =>
+    pkg.parseEditorAction({
+      action: "paint",
+      layerPath: "bad\npath",
+      pixels: [{ x: 0, y: 0, rgba: [1, 2, 3, 255] }],
+    })
+  );
+
+  const shorthand = pkg.normalizePaintPixels(
+    [
+      [10, 12],
+      [11, 12],
+    ],
+    [53, 47, 68, 255]
+  );
+  assert.deepEqual(shorthand, [
+    { x: 10, y: 12, rgba: [53, 47, 68, 255] },
+    { x: 11, y: 12, rgba: [53, 47, 68, 255] },
+  ]);
+
+  assert.throws(() => pkg.parseEditorAction({ action: "paint", pixels: [] }));
+  assert.throws(() => pkg.parseEditorAction({ action: "undo", steps: 0 }));
+  assert.throws(() => pkg.parseEditorAction({ action: "undo", steps: 99 }));
+  assert.throws(() =>
+    pkg.parseEditorAction({
+      action: "paint",
+      pixels: [{ x: 0, y: 0, rgba: [256, 0, 0, 255] }],
+    })
+  );
+});
+
+test("ensureBespritedBundle copies and verifies checksums from an existing bundle directory", async () => {
+  const sourceDir = path.resolve(__dirname, "../../.build-cache/build/web/bin");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-install-test-"));
+  try {
+    assert.equal(await pkg.isBespritedInstalled(tempDir), false);
+    const first = await pkg.ensureBespritedBundle({
+      directory: tempDir,
+      sourceDirectory: sourceDir,
+    });
+    assert.equal(first.installed, true);
+    assert.equal(await pkg.isBespritedInstalled(tempDir), true);
+
+    const second = await pkg.ensureBespritedBundle({
+      directory: tempDir,
+      sourceDirectory: sourceDir,
+    });
+    assert.equal(second.installed, false);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("EditorSessionBroker enforces owner isolation, single in-flight operation, and atomic reply idempotency", async () => {
+  const store = new pkg.InMemoryEditorSessionStore();
+  const broker = pkg.createEditorSessionBroker(store, { pollIntervalMs: 10, commandSeconds: 5 });
+  const owner = crypto.randomUUID();
+  const stranger = crypto.randomUUID();
+  const project = crypto.randomUUID();
+  const asset = "a".repeat(64);
+
+  const session = await broker.openEditor(owner, { project, asset, card: "card_test" });
+  assert.equal(await broker.pollEditor(stranger, project, session), undefined);
+  assert.equal(await broker.pollEditor(owner, crypto.randomUUID(), session), undefined);
+
+  const pending = broker.runEditorOperation(owner, project, "active", asset, { action: "capture" });
+  let command = null;
+  for (let i = 0; i < 20 && !command; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+    command = await broker.pollEditor(owner, project, session);
+  }
+  assert.equal(command?.action, "capture");
+
+  await assert.rejects(
+    () => broker.runEditorOperation(owner, project, "active", asset, { action: "capture" }),
+    /already in progress/
+  );
+  assert.equal(await broker.answerEditor(stranger, project, session, command.id, { png: "a" }), false);
+  assert.equal(await broker.answerEditor(owner, project, session, crypto.randomUUID(), { png: "a" }), false);
+  assert.equal(await broker.answerEditor(owner, project, session, command.id, { png: "b", revision: 2 }), true);
+  assert.equal(await broker.answerEditor(owner, project, session, command.id, { png: "other" }), false);
+
+  const result = await pending;
+  assert.equal(result.png, "b");
+  assert.equal(result.revision, 2);
+  assert.equal(result.editor.session, session);
+
+  await broker.closeEditor(owner, project, session);
+  await assert.rejects(
+    () => broker.runEditorOperation(owner, project, "active", asset, { action: "capture" }),
+    /Open the artwork/
+  );
+});
+
+test("connectBespritedIframe handles handshake, save/save-copy, paint, capture, and v1.26.12-spellsource.3 undo fallback", async () => {
+  const prevMessageChannel = globalThis.MessageChannel;
+  globalThis.MessageChannel = MessageChannel;
+  try {
+    let embeddedPort = null;
+    const keyEvents = [];
+    let pumpCalls = 0;
+    const fakePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer;
+
+    const contentWindow = {
+      Module: {
+        _pumpBrowserInput() {
+          pumpCalls++;
+        },
+      },
+      document: {
+        getElementById() {
+          return { focus() {} };
+        },
+      },
+      dispatchEvent(ev) {
+        keyEvents.push({ type: ev.type, key: ev.key, ctrlKey: ev.ctrlKey });
+        if (ev.type === "keydown" && ev.ctrlKey && ev.key.toLowerCase() === "s" && embeddedPort) {
+          setTimeout(() => {
+            embeddedPort.postMessage({ type: "save", id: 77, bytes: new Uint8Array([1, 2, 3, 4]).buffer });
+          }, 5);
+        }
+        return true;
+      },
+      postMessage(msg, _origin, transfer) {
+        assert.equal(msg.type, "besprited:connect");
+        embeddedPort = transfer[0];
+        embeddedPort.onmessage = ({ data }) => {
+          if (data.type === "open") {
+            assert.equal(data.bytes.byteLength, 16);
+          } else if (data.type === "editor-operation") {
+            if (data.action === "capture" || data.action === "paint") {
+              if (data.action === "paint") {
+                embeddedPort.postMessage({ type: "save", id: 1, bytes: new Uint8Array([9, 9]).buffer });
+              }
+              setTimeout(() => {
+                embeddedPort.postMessage({ type: "operation-frame", id: data.id, bytes: fakePng.slice(0) });
+              }, 10);
+            } else {
+              // Simulate released v1.26.12-spellsource.3 rejecting undo/redo/save over MessagePort
+              embeddedPort.postMessage({
+                type: "operation-failed",
+                id: data.id,
+                message: "Unknown editor operation",
+              });
+            }
+          }
+        };
+        setTimeout(() => embeddedPort.postMessage({ type: "ready" }), 5);
+      },
+    };
+
+    let saves = 0;
+    const conn = pkg.connectBespritedIframe(
+      { contentWindow },
+      {
+        initial: new ArrayBuffer(16),
+        origin: "http://127.0.0.1:17235",
+        onSave: async () => {
+          saves++;
+          return { revision: saves };
+        },
+      }
+    );
+
+    await conn.waitUntilReady();
+    const painted = await conn.executeOperation({
+      action: "paint",
+      frame: 0,
+      layer: 0,
+      pixels: [{ x: 1, y: 1, rgba: [255, 0, 0, 255] }],
+    });
+    assert.equal(painted.revision, 1);
+
+    const undone = await conn.executeOperation({ action: "undo", steps: 1 });
+    assert.equal(undone.revision, 2);
+    assert.ok(keyEvents.some((e) => e.type === "keydown" && e.ctrlKey && e.key.toLowerCase() === "z"));
+    assert.ok(keyEvents.some((e) => e.type === "keydown" && e.ctrlKey && e.key.toLowerCase() === "s"));
+    assert.ok(pumpCalls > 0);
+    conn.close();
+  } finally {
+    globalThis.MessageChannel = prevMessageChannel;
+  }
+});
+
+test("BespritedMcpServer speaks stdio JSON-RPC 2.0, exposes tools and pixel-art/dimetric resources", async () => {
+  const calls = [];
+  const fakePngBase64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
+  const server = new pkg.BespritedMcpServer({
+    backend: {
+      async executeOperation(action) {
+        calls.push(action);
+        if (action.action === "list-layers") {
+          return {
+            png: "",
+            data: {
+              layerCount: 2,
+              layers: [
+                { index: 0, name: "In - Board", path: "Interior outlines/In - Board", kind: "image" },
+                { index: 1, name: "Interior outlines", path: "Interior outlines", kind: "group" },
+              ],
+            },
+          };
+        }
+        return { png: fakePngBase64, revision: calls.length, saveKind: "save", outputPath: "/tmp/out.aseprite" };
+      },
+      async getStatus() {
+        return { filePath: "/tmp/in.aseprite", outputPath: "/tmp/out.aseprite", revision: calls.length };
+      },
+    },
+  });
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const transport = new pkg.BespritedMcpStdioTransport({ server, input, output });
+  transport.start();
+
+  let buffer = "";
+  const pending = new Map();
+  output.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    let idx = buffer.indexOf("\n");
+    while (idx >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line) {
+        const msg = JSON.parse(line);
+        const resolve = pending.get(msg.id);
+        if (resolve) {
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      }
+      idx = buffer.indexOf("\n");
+    }
+  });
+
+  let nextId = 1;
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      input.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0" } });
+  assert.equal(init.result.protocolVersion, "2025-03-26");
+
+  const tools = await rpc("tools/list", {});
+  const names = tools.result.tools.map((t) => t.name);
+  for (const expected of [
+    "besprited_capture",
+    "besprited_capture_region",
+    "besprited_review_notes",
+    "besprited_probe_pixels",
+    "besprited_audit_outlines",
+    "besprited_inspect_fills",
+    "besprited_validate_groups",
+    "besprited_snapshot",
+    "besprited_compare",
+    "besprited_preview_patch",
+    "besprited_list_layers",
+    "besprited_paint",
+    "besprited_set_layer_visibility",
+    "besprited_undo",
+    "besprited_redo",
+    "besprited_save",
+    "besprited_status",
+  ]) {
+    assert.ok(names.includes(expected), `missing tool ${expected}`);
+  }
+
+  const listLayersRes = await rpc("tools/call", { name: "besprited_list_layers", arguments: {} });
+  assert.equal(listLayersRes.result.isError, false);
+  assert.equal(listLayersRes.result.structuredContent.layerCount, 2);
+  assert.deepEqual(calls.shift(), { action: "list-layers" });
+
+  const visRes = await rpc("tools/call", {
+    name: "besprited_set_layer_visibility",
+    arguments: { layerPath: "Interior outlines", visible: false, collapsed: true },
+  });
+  assert.equal(visRes.result.isError, false);
+  assert.deepEqual(calls.shift(), {
+    action: "set-layer-visibility",
+    layerPath: "Interior outlines",
+    visible: false,
+    collapsed: true,
+  });
+
+  // Test shorthand tuple paint (Dinky Diner compatibility)
+  const paintRes = await rpc("tools/call", {
+    name: "besprited_paint",
+    arguments: { layer: 0, pixels: [[4, 4], [5, 4]], rgba: [33, 33, 92, 255] },
+  });
+  assert.equal(paintRes.result.isError, false);
+  assert.equal(paintRes.result.content.find((c) => c.type === "image").data, fakePngBase64);
+  assert.equal(calls[0].action, "paint");
+  assert.equal(calls[0].pixels.length, 2);
+
+  const undoRes = await rpc("tools/call", { name: "besprited_undo", arguments: { steps: 1 } });
+  assert.equal(undoRes.result.isError, false);
+  assert.deepEqual(calls[1], { action: "undo", steps: 1 });
+
+  const redoRes = await rpc("tools/call", { name: "besprited_redo", arguments: { steps: 1 } });
+  assert.equal(redoRes.result.isError, false);
+  assert.deepEqual(calls[2], { action: "redo", steps: 1 });
+
+  const saveRes = await rpc("tools/call", { name: "besprited_save", arguments: {} });
+  assert.equal(saveRes.result.isError, false);
+  assert.deepEqual(calls[3], { action: "save" });
+
+  const resources = await rpc("resources/list", {});
+  const uris = resources.result.resources.map((r) => r.uri);
+  assert.ok(uris.includes("besprited://guides/drawing"));
+  assert.ok(uris.includes("besprited://guides/dimetric"));
+
+  for (const uri of ["besprited://guides/drawing", "besprited://guides/dimetric"]) {
+    const readRes = await rpc("resources/read", { uri });
+    const markdown = readRes.result.contents[0].text;
+    assert.match(markdown, /besprited_paint/);
+  }
+
+  await transport.close();
+});
+
+test("inspection helpers perform 8x nearest-neighbor scaling, zoom bounding/tiling, notes clustering, palette grid, outline and fill analysis", () => {
+  // Multi-layer batches & expectedRevision parsing
+  const batched = pkg.parseEditorAction({
+    action: "paint",
+    frame: 0,
+    expectedRevision: 3,
+    batches: [
+      { layerPath: "Interior outlines/In - Pasta", pixels: [{ x: 1, y: 2, rgba: [10, 20, 30, 255] }] },
+      { layerPath: "Fill - Pasta", pixels: [{ x: 1, y: 3, rgba: [200, 180, 90, 255] }] },
+    ],
+  });
+  assert.equal(batched.action, "paint");
+  assert.equal(batched.expectedRevision, 3);
+  assert.equal(batched.batches.length, 2);
+
+  // 8x nearest-neighbor scaling & PNG roundtrip
+  const src2x2 = new Uint8Array([
+    255, 0, 0, 255,   0, 255, 0, 255,
+    0, 0, 255, 255,   255, 255, 0, 128,
+  ]);
+  const zoom8x = pkg.resolveBoundedIntegerZoom(2, 2, pkg.DEFAULT_REVIEW_ZOOM);
+  assert.equal(zoom8x.requestedZoom, 8);
+  assert.equal(zoom8x.actualZoom, 8);
+  assert.equal(zoom8x.zoomReduced, false);
+  assert.equal(zoom8x.outputWidth, 16);
+  assert.equal(zoom8x.outputHeight, 16);
+  const scaled8x = pkg.scaleNearestNeighbor(src2x2, 2, 2, zoom8x.actualZoom);
+  assert.equal(scaled8x.width, 16);
+  assert.equal(scaled8x.height, 16);
+  // Every pixel in top-left 8x8 block must equal [255,0,0,255]
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      const idx = (y * 16 + x) * 4;
+      assert.deepEqual(Array.from(scaled8x.rgba.slice(idx, idx + 4)), [255, 0, 0, 255]);
+    }
+  }
+  const pngBuf = pkg.encodeRgbaToPngBuffer(scaled8x.rgba, 16, 16);
+  assert.deepEqual(Array.from(pngBuf.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+
+  // Oversized zoom bounding (1280x720 at default 8x -> clamped to 1x when tile=false, or tiled when tile=true)
+  const clamped = pkg.resolveBoundedIntegerZoom(1280, 720);
+  assert.equal(clamped.requestedZoom, 8);
+  assert.equal(clamped.actualZoom, 1);
+  assert.equal(clamped.zoomReduced, true);
+
+  const tiled = pkg.computeTiledRectsForZoom({ x: 0, y: 0, width: 300, height: 200 }, 8, 1024);
+  assert.equal(tiled.actualZoom, 8);
+  assert.equal(tiled.zoomReduced, false);
+  assert.ok(tiled.tiles.length >= 4);
+
+  // Notes clustering separates distant annotations instead of one huge union box
+  const noteImg = new Uint8Array(100 * 100 * 4);
+  const setPx = (buf, w, x, y, r, g, b, a = 255) => {
+    const o = (y * w + x) * 4;
+    buf[o] = r; buf[o + 1] = g; buf[o + 2] = b; buf[o + 3] = a;
+  };
+  setPx(noteImg, 100, 5, 5, 255, 0, 255);
+  setPx(noteImg, 100, 8, 7, 255, 0, 255);
+  setPx(noteImg, 100, 90, 88, 255, 0, 255);
+  const clustered = pkg.clusterAnnotationPixels(noteImg, 100, 100, 24);
+  assert.equal(clustered.totalOpaquePixels, 3);
+  assert.equal(clustered.clusters.length, 2);
+
+  // Palette grid formatter
+  const gridRes = pkg.formatPaletteGrid(
+    src2x2,
+    { x: 10, y: 20, width: 2, height: 2 },
+    [
+      [255, 0, 0, 255],
+      [0, 255, 0, 255],
+      [0, 0, 255, 255],
+    ]
+  );
+  assert.equal(gridRes.offPaletteCount, 1);
+  assert.match(gridRes.gridText, /20 #1/);
+
+  // Outline & fill analysis
+  const outlineImg = new Uint8Array(10 * 10 * 4);
+  // 2x2 block at (1,1) and isolated pixel at (8,8)
+  for (const [x, y] of [[1, 1], [2, 1], [1, 2], [2, 2], [8, 8]]) {
+    setPx(outlineImg, 10, x, y, 40, 30, 50);
+  }
+  const outlineAudit = pkg.analyzeOutlinePixels(outlineImg, outlineImg, { x: 100, y: 200, width: 10, height: 10 });
+  assert.equal(outlineAudit.counts.blocks2x2, 1);
+  assert.equal(outlineAudit.counts.isolatedPixels, 1);
+
+  // Fill with enclosed 1x1 transparent hole at (3,3)
+  const fillImg = new Uint8Array(8 * 8 * 4);
+  for (let y = 2; y <= 4; y++) {
+    for (let x = 2; x <= 4; x++) {
+      if (x === 3 && y === 3) continue;
+      setPx(fillImg, 8, x, y, 220, 180, 80);
+    }
+  }
+  const fillAudit = pkg.analyzeFillComponents(fillImg, { x: 0, y: 0, width: 8, height: 8 });
+  assert.equal(fillAudit.opaqueComponentCount, 1);
+  assert.equal(fillAudit.enclosedHoleCount, 1);
+  assert.deepEqual(fillAudit.enclosedHoles[0].samplePoint, { x: 3, y: 3 });
+});

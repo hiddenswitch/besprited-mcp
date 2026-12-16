@@ -780,6 +780,8 @@ export function createBespritedWatchdog(options: BespritedWatchdogOptions) {
         const rect = canvas.getBoundingClientRect();
         // Dispatch a harmless hover pointermove + requestAnimationFrame to prove real
         // ChromeMain rAF, SDL input pump, C++ UI worker event consumption, and present progress!
+        const probe = canvas as HTMLCanvasElement & { __bespritedProbeOffset?: number };
+        probe.__bespritedProbeOffset = probe.__bespritedProbeOffset ? 0 : 2;
         const hx = rect.left + Math.min(24, Math.max(4, rect.width * 0.5));
         const hy = rect.top + Math.min(12, Math.max(4, rect.height * 0.05));
         const PtrEventCtor =
@@ -791,7 +793,7 @@ export function createBespritedWatchdog(options: BespritedWatchdogOptions) {
             isPrimary: true,
             button: -1,
             buttons: 0,
-            clientX: hx + ((Date.now() & 1) ? 1 : 0),
+            clientX: hx + probe.__bespritedProbeOffset,
             clientY: hy,
             bubbles: true,
           })

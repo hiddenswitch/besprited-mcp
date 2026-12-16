@@ -11,6 +11,7 @@ export async function createDocumentBackend(
       revision = c.revision;
     },
     () => {},
+    true,
   );
   const initial = await rpc.ready;
   revision = initial.revision;

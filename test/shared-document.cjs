@@ -66,6 +66,7 @@ async function test() {
       documents: { board: file, kitchen, components },
       origins: [origin, appOrigin],
       principals,
+      sessionSeconds: Number(process.env.SHARED_SESSION_SECONDS || 900),
       bundle: bin,
       bridge: require.resolve("../dist/browser"),
     }),
@@ -146,7 +147,7 @@ async function test() {
             super.onmessage = (event) => {
               if (!window.halfRTT) return callback(event);
               setTimeout(() => {
-                if (JSON.parse(event.data).type === "reply")
+                if (typeof event.data === "string" && JSON.parse(event.data).type === "reply")
                   window.lastAck = performance.timeOrigin + performance.now();
                 callback(event);
               }, halfRTT);
@@ -180,11 +181,19 @@ async function test() {
     await local.goto(origin);
     const bytes = fs.readFileSync(file).toString("base64");
     await local.evaluate(async (bytes) => {
+      let failSave = false,
+        revision = 0;
       const session = await exports.connectDocumentIframe(document.querySelector("iframe"), {
         transport: "in-process",
         options: {
           initial: Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)).buffer,
-          onSave: () => ({ revision: 1 }),
+          onSave: ({ bytes }) => {
+            if (failSave) throw new Error("Injected host failure");
+            const view = new DataView(bytes);
+            if (view.getUint32(0, true) !== bytes.byteLength || view.getUint16(4, true) !== 0xa5e0)
+              throw new Error("Corrupt local checkpoint");
+            return { revision: ++revision };
+          },
         },
       });
       for (let i = 0; i < 80; i++) {
@@ -212,6 +221,18 @@ async function test() {
       const tree = await session.executeOperation({ action: "list-layers" });
       if (tree.data.layers[1]?.name !== "Ink") throw Error("Local layer missing");
       await session.executeOperation({ action: "undo", steps: 1 });
+      failSave = true;
+      let refused = false;
+      try {
+        await session.executeOperation({ action: "save" });
+      } catch (e) {
+        if (!/could not save|injected host failure/i.test(e.message)) throw e;
+        refused = true;
+      }
+      if (!refused) throw Error("Failed save was acknowledged");
+      failSave = false;
+      await session.executeOperation({ action: "save" });
+      if (revision !== 4) throw Error("Unexpected local save count " + revision);
       session.close();
     }, bytes);
     await local.close();
@@ -324,6 +345,23 @@ async function test() {
     }
     await backend.executeOperation({ action: "undo", steps: 1 });
     await check(9);
+    const selectLayer = (peer, layer) =>
+      peer.evaluate(
+        (index) =>
+          session.editor
+            .executeOperation({ action: "set-layer-visibility", layer: index, select: true })
+            .then(() => {}),
+        layer,
+      );
+    await selectLayer(pages[0], 0);
+    await selectLayer(pages[1], 1);
+    const activeLayer = (peer) =>
+      peer.evaluate(() =>
+        session.editor
+          .executeOperation({ action: "list-layers" })
+          .then((r) => r.data.activeLayerIndex),
+      );
+    assert.deepEqual(await Promise.all(pages.map(activeLayer)), [0, 1]);
     await backend.executeOperation({
       action: "structure",
       kind: "insert-frame",
@@ -331,8 +369,25 @@ async function test() {
       expectedRevision: 9,
     });
     await check(10);
+    await pages[1].bringToFront();
+    await pages[1].frameLocator("iframe").locator("canvas").focus();
+    await pages[1].keyboard.press("ArrowRight");
+    await pages[1].waitForFunction(
+      async () =>
+        (await session.editor.executeOperation({ action: "list-layers" })).data.activeFrame === 1,
+      null,
+      { timeout: 4000 },
+    );
+    assert.equal(
+      await pages[0].evaluate(() =>
+        session.editor.executeOperation({ action: "list-layers" }).then((r) => r.data.activeFrame),
+      ),
+      0,
+    );
     await backend.executeOperation({ action: "undo", steps: 1 });
     await check(11);
+    assert.deepEqual(await Promise.all(pages.map(activeLayer)), [0, 1]);
+    await selectLayer(pages[1], 0);
     const activeFrame = (page) =>
       page.evaluate(() =>
         session.editor.executeOperation({ action: "list-layers" }).then((r) => r.data.activeFrame),
@@ -359,7 +414,25 @@ async function test() {
     assert.equal(await activeFrame(pages[0]), 1);
     await backend.executeOperation({ action: "undo", steps: 1 });
     await check(15);
+    const status = await backend.getStatus();
+    assert.equal(status.revision, 15);
+    assert.equal(status.saved, 15);
+    assert.equal(status.readerRevision, 15);
+    assert.ok(status.writer.running && status.reader.running);
+    assert.ok(status.writer.responseAgeMs >= 0);
     assert.equal(await activeFrame(pages[0]), 0);
+    const viewer = await browser.newPage();
+    await viewer.addInitScript(() =>
+      Object.defineProperty(window, "SharedArrayBuffer", { value: undefined }),
+    );
+    await viewer.goto(appOrigin);
+    await viewer.fill("#key", endpoints[1].token);
+    await viewer.click("form button");
+    await viewer.waitForFunction(() => document.querySelector("main img")?.naturalWidth > 0, null, {
+      timeout: 10000,
+    });
+    assert.equal(await viewer.locator("iframe").count(), 0);
+    assert.ok(await viewer.locator("#save").isDisabled());
     const workshop = await browser.newPage({ viewport: { width: 1024, height: 720 } });
     workshop.on("pageerror", (e) => console.error("workshop", e));
     workshop.on("console", (m) => {
@@ -397,6 +470,12 @@ async function test() {
       null,
       { timeout: 10000 },
     );
+    await viewer.waitForFunction(
+      () => document.querySelector("output").textContent.endsWith("revision 1"),
+      null,
+      { timeout: 10000 },
+    );
+    await viewer.close();
     // A rejected optimistic stroke survives a new browser session on this profile.
     await workshop.evaluate(async () => {
       const session = await sessions.get("kitchen").ready;
@@ -491,6 +570,49 @@ async function test() {
       if (process.env.SHARED_LATENCY_REPORT)
         fs.writeFileSync(process.env.SHARED_LATENCY_REPORT, JSON.stringify(metrics));
       assert.ok(percentiles(metrics.remoteDraw)[1] < 150, "Slow remote WebGL draw");
+    }
+    if (process.env.SHARED_LONG_RESUME) {
+      // Hold one peer offline for more changes than the live message limit.
+      await pages[1].evaluate(() => {
+        const Original = window.WebSocket;
+        window.WebSocket = class extends Original {
+          send(message) {
+            if (JSON.parse(message).version) {
+              window.resumePeer = () => super.send(message);
+              return;
+            }
+            super.send(message);
+          }
+        };
+        lastSocket.close();
+        window.renewalSave = session.submit({ action: "save" });
+      });
+      await pages[1].waitForFunction(() => window.resumePeer !== undefined, null, {
+        timeout: 3000,
+      });
+      await pages[0].evaluate(async () => {
+        for (let n = 0; n < 150; n++) {
+          await session.submit({
+            action: "paint",
+            native: false,
+            frame: 0,
+            pixels: [[0, 50, 50, (n | 0xff001100) >>> 0]],
+          });
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      });
+      revision += 150;
+      await pages[1].evaluate(() => resumePeer());
+      assert.equal(await pages[1].evaluate(async () => (await renewalSave).saved), revision);
+      await check(revision);
+      const color = await pages[1].evaluate(async () => {
+        const sample = await session.editor.executeOperation({
+          action: "inspect-document",
+          query: { mode: "composite", x: 50, y: 50, width: 1, height: 1 },
+        });
+        return [...new Uint8Array(sample.rawBytes)];
+      });
+      assert.deepEqual(color, [149, 17, 0, 255]);
     }
     if (minutes > 0) {
       const started = performance.now(),

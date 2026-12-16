@@ -759,13 +759,14 @@ interface DocumentCommit {
   body: string;
 }
 interface DocumentJoin {
+  rights: string[];
   snapshotRevision: number;
   snapshotHash: string;
   head: string;
   generation: string;
   revision: number;
   meta: { layers: { index: number; path: string }[]; [key: string]: unknown };
-  bytes: string;
+  bytes: ArrayBuffer;
   changes: DocumentCommit[];
 }
 interface DocumentReply {
@@ -779,8 +780,9 @@ interface DocumentReply {
 
 export function openDocumentTransport(
   endpoint: DocumentEndpoint,
-  onChange: (change: DocumentCommit) => void,
+  onChange: (change: DocumentCommit) => void | Promise<void>,
   onDisconnect: (error: Error) => void,
+  headless = false,
 ) {
   const url = new URL(endpoint.url);
   if (
@@ -828,11 +830,12 @@ export function openDocumentTransport(
     if (expected !== event.chain) throw new Error("Document digest mismatch");
     chain = expected;
     cursor = event.revision;
-    if (notify) onChange(event);
+    if (notify) await onChange(event);
   }
   function connect() {
     if (closed) return;
-    const ws = (socket = new WebSocket(url));
+    const ws = (socket = new WebSocket(url, "besprited.v1"));
+    ws.binaryType = "arraybuffer";
     const timer = setTimeout(() => ws.close(), 15000);
     ws.onopen = () =>
       ws.send(
@@ -841,6 +844,7 @@ export function openDocumentTransport(
           document: endpoint.document,
           token: endpoint.token,
           verified: true,
+          headless,
           resume: generation ? { generation, revision: cursor, chain } : undefined,
         }),
       );
@@ -854,7 +858,15 @@ export function openDocumentTransport(
         .then(async () => {
           --queued;
           if (closed || ws !== socket) return;
-          const data = JSON.parse(event.data);
+          let data;
+          if (event.data instanceof ArrayBuffer) {
+            const size = new DataView(event.data).getUint32(0);
+            if (connected || size > event.data.byteLength - 4)
+              throw new Error("Invalid checkpoint header");
+            data = JSON.parse(new TextDecoder().decode(new Uint8Array(event.data, 4, size)));
+            if (data.type !== "joined") throw new Error("Unexpected binary message");
+            data.bytes = event.data.slice(4 + size);
+          } else data = JSON.parse(event.data);
           if (data.type === "joined" && !connected) {
             clearTimeout(timer);
             const resuming = !!generation;
@@ -867,23 +879,27 @@ export function openDocumentTransport(
                 throw new Error("Wrong document resume point");
             } else {
               if (
-                !data.snapshotHash ||
-                (await hash(Uint8Array.from(atob(data.bytes), (c) => c.charCodeAt(0)))) !==
-                  data.snapshotHash
+                !(data.bytes instanceof ArrayBuffer) ||
+                (!headless &&
+                  (data.bytes.byteLength < 128 ||
+                    (await hash(new Uint8Array(data.bytes))) !== data.snapshotHash))
               )
                 throw new Error("Invalid document checkpoint");
               cursor = data.snapshotRevision;
               chain = data.chain;
             }
-            for (const item of data.changes) await change(item, resuming);
+            for (const item of data.changes) {
+              if (closed) return;
+              await change(item, resuming);
+            }
             if (cursor !== data.revision || chain !== data.head)
               throw new Error("Incomplete document replay");
             generation = data.generation;
             connected = true;
             attempts = 0;
             if (!resuming) resolveJoin(data);
-            endpoint.onConnection?.("online");
             if (ws.readyState === WebSocket.OPEN) pending.forEach((p) => ws.send(p.wire));
+            endpoint.onConnection?.("online");
           } else if (data.type === "commit" && connected) await change(data);
           else if (data.type === "reply") {
             const p = pending.get(data.id);
@@ -914,8 +930,9 @@ export function openDocumentTransport(
     ready,
     request(intent: DocumentIntent, base: number, id = makeUuid()): Promise<DocumentReply> {
       return new Promise((resolve, reject) => {
-        if (closed || !connected || socket.readyState !== WebSocket.OPEN || pending.has(id))
-          return reject(new Error("Document offline"));
+        if (closed || !generation) return reject(new Error("Document offline"));
+        if (pending.has(id) || pending.size >= 64)
+          return reject(new Error("Document request queue full or duplicate ID"));
         const wire = JSON.stringify({ ...intent, id, base, generation });
         const timeout = setTimeout(() => close(new Error("Document response timed out")), 30000);
         pending.set(id, {
@@ -929,7 +946,10 @@ export function openDocumentTransport(
             reject(e);
           },
         });
-        socket.send(wire);
+        // Session renewal can overlap a fresh save or the next step of a
+        // committed operation. Hold the original base and ID until verified
+        // resume, just as for a request whose acknowledgment was lost.
+        if (connected && socket.readyState === WebSocket.OPEN) socket.send(wire);
       });
     },
     close: () => close(),
@@ -1031,43 +1051,53 @@ export async function connectSharedIframe(
     iframe.inert = true;
     onError(err);
   };
-  let backlog = 0;
-  const apply = (change: DocumentCommit, replay = false) => {
+  const applyOne = async (change: DocumentCommit) => {
     if (closed) return;
-    if (!replay && ++backlog > 128) {
-      stop(new Error("Replica fell behind. Reopen to resync."));
-      return;
+    if (change.revision !== revision + 1)
+      throw new Error("Missing document revision. Reopen to resync.");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await editor.executeOperation({
+          action: "apply-commit",
+          body: change.body,
+        } as unknown as EditorCommand);
+        break;
+      } catch (e) {
+        if (attempt >= 500 || !/Document busy|Activate the project|not open yet/.test(String(e)))
+          throw e;
+        await waitMs(20);
+      }
     }
-    queue = queue
-      .then(async () => {
-        if (closed) return;
-        if (change.revision !== revision + 1)
-          throw new Error("Missing document revision. Reopen to resync.");
-        for (let attempt = 0; ; attempt++) {
-          try {
-            await editor.executeOperation({
-              action: "apply-commit",
-              body: change.body,
-            } as unknown as EditorCommand);
-            break;
-          } catch (e) {
-            if (
-              attempt >= 500 ||
-              !/Document busy|Activate the project|not open yet/.test(String(e))
-            )
-              throw e;
-            await waitMs(20);
-          }
-        }
-        editor.setRevision((revision = change.revision));
-        if (!replay) --backlog;
-      })
-      .catch(stop);
+    editor.setRevision((revision = change.revision));
   };
-  const transport = openDocumentTransport(endpoint, apply, stop);
+  // Backpressure is applied at the bounded socket inbox. Reconnect can replay
+  // a long suffix without enqueueing the entire history on the iframe.
+  const apply = (change: DocumentCommit) => {
+    queue = queue.then(() => applyOne(change)).catch(stop);
+    return queue;
+  };
+  iframe.inert = true;
+  let opened = false;
+  let online = false;
+  const transport = openDocumentTransport(
+    {
+      ...endpoint,
+      onConnection(state) {
+        online = state === "online";
+        if (!online) iframe.inert = true;
+        else if (opened)
+          void queue.then(() => {
+            if (online && !closed) iframe.inert = false;
+          });
+        endpoint.onConnection?.(state);
+      },
+    },
+    apply,
+    stop,
+  );
   const initial = await transport.ready;
   revision = initial.snapshotRevision;
-  const bytes = Uint8Array.from(atob(initial.bytes), (c) => c.charCodeAt(0)).buffer;
+  const bytes = initial.bytes;
   let drafts: Awaited<ReturnType<typeof draftStore>> | undefined;
   const unavailable = () =>
     onError(new Error("Draft storage unavailable. Download rejected strokes before closing."));
@@ -1134,12 +1164,22 @@ export async function connectSharedIframe(
     },
   });
   try {
-    initial.changes.forEach((change) => apply(change, true));
+    queue = queue
+      .then(async () => {
+        for (const change of initial.changes) {
+          if (closed) return;
+          await applyOne(change);
+        }
+        initial.changes.length = 0;
+      })
+      .catch(stop);
     await restoreDrafts();
     await editor.waitUntilReady();
     await queue;
     editor.setRevision(revision);
     if (closed) throw new Error("Failed to synchronize");
+    opened = true;
+    iframe.inert = !online;
   } catch (e) {
     drafts?.close();
     transport.close();
@@ -1148,6 +1188,8 @@ export async function connectSharedIframe(
   }
   return {
     editor,
+    canEdit: initial.rights.includes("edit"),
+    canSave: initial.rights.includes("export"),
     executeOperation: networkOperations(endpoint, initial.meta, submit),
     submit,
     close() {

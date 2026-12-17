@@ -16,7 +16,10 @@ export interface BespritedSaveOutcome {
 }
 
 export interface ConnectBespritedIframeOptions {
-  onDocumentIntent?: (intent: DocumentIntent | { action: "unsupported" }) => void;
+  onDocumentIntent?: (
+    intent: DocumentIntent | { action: "unsupported" },
+    rejectStroke: () => void,
+  ) => void;
   initial: ArrayBuffer;
   origin?: string;
   operationTimeoutMs?: number;
@@ -269,7 +272,7 @@ export function connectBespritedIframe(
     if (!data || typeof data !== "object") return;
 
     if (data.type === "document-intent" && options.onDocumentIntent) {
-      options.onDocumentIntent(data.intent);
+      options.onDocumentIntent(data.intent, () => port.postMessage({ type: "stroke-rejected" }));
       return;
     }
     if (data.type === "ready") {
@@ -1393,9 +1396,11 @@ export async function connectSharedIframe(
   const attach = () => connectBespritedIframe(iframe, {
     initial: bytes,
     onOpenFailed: (message) => stop(new Error(message)),
-    onDocumentIntent: (intent) => {
+    onDocumentIntent: (intent, rejectStroke) => {
       if (intent.action === "unsupported")
         onError(new Error("This tool is unavailable in a shared document"));
+      // A rejected stroke gets no replica commit to replace the local preview.
+      else if (intent.action === "paint") void submit(intent).catch(rejectStroke);
       else void submit(intent);
     },
   });

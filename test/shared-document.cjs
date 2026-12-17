@@ -332,6 +332,40 @@ async function test() {
       y = Math.floor(start / screenshot.width) + 40;
     await canvas.focus();
     await delay(150);
+    // Hold the actual brush intent, then force a stale revision. Inspect
+    // the displayed pixels, since document queries exclude local previews.
+    const painter = pages[0].frames()[1];
+    await painter.evaluate(() => {
+      const send = Module.documentIntent;
+      Module.documentIntent = (json) => {
+        Module.documentIntent = send;
+        window.rejectTestStroke = () => send(JSON.stringify({ ...JSON.parse(json), expectedRevision: 0 }));
+      };
+    });
+    const checkStroke = async (color) => {
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const image = PNG.sync.read(await canvas.screenshot());
+        let matches = true;
+        for (let offset = 4; offset < 60; offset++)
+          if (image.data.readUInt32BE(4 * (image.width * y + x + offset)) !== color) matches = false;
+        if (matches) return;
+        await delay(50);
+      }
+      assert.fail("Unexpected stroke pixels on the painting peer");
+    };
+    await checkStroke(0x8b183aff);
+    await pages[0].mouse.move(x, y);
+    await pages[0].mouse.down();
+    await pages[0].mouse.move(x + 70, y, { steps: 12 });
+    await pages[0].mouse.up();
+    await painter.waitForFunction(() => !!window.rejectTestStroke);
+    await pages[0].mouse.move(x + 88, y + 32);
+    await checkStroke(0xffffffff);
+    await painter.evaluate(() => window.rejectTestStroke());
+    await pages[0].waitForFunction(() => errors.length);
+    assert.deepEqual(await pages[0].evaluate(() => errors.splice(0)), ["Stale revision"]);
+    await checkStroke(0x8b183aff);
+    await check(1);
     await pages[0].mouse.move(x, y);
     await pages[0].mouse.down();
     await pages[0].mouse.move(x + 20, y, { steps: 12 });

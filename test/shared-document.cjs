@@ -605,6 +605,7 @@ async function test() {
           ...paint, pixels: [{ x: 4, y: 5, rgba: [5, 6, 7, 255] }],
         });
         await author.waitForFunction(n => recoverySession.editor.getRevision() === n, overlapping.revision);
+        await author.evaluate(() => recoverySession.submit({ action: "save" }));
         await author.evaluate(async () => {
           try { await recoverySession.submit({ action: "undo" }); }
           catch (error) { if (error.message.includes("Conflict")) return; throw error; }
@@ -653,6 +654,44 @@ async function test() {
         assert.equal(await author.locator("main img").count(), 0);
         assert.ok(await author.locator("#viewOnly").isEnabled());
         console.log("Same-tab Menu switches preserved the editor on cancel and required fresh sign-in");
+        // The hidden recovery and visibility change require native undo
+        // commands. Only the earlier raster edits may be skipped on join.
+        await artist.executeOperation({ action: "save" });
+        const probe = require("../dist/browser").openDocumentTransport(
+          menuEndpoint, () => {}, () => {},
+        );
+        try {
+          const snapshot = await probe.ready;
+          assert.equal(snapshot.snapshotRevision, overlapping.revision);
+          assert.equal(snapshot.changes.length, 2);
+          assert.equal(snapshot.saved, overlapping.revision + 2);
+        } finally {
+          probe.close();
+        }
+        await author.fill("#key", endpoints[0].token);
+        await author.click("#login button");
+        await author.waitForFunction(() => !document.querySelector("#save").disabled);
+        const replay = await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          const inspect = async () => {
+            const tree = (await session.editor.executeOperation({ action: "list-layers" })).data;
+            const pixel = await session.editor.executeOperation({
+              action: "inspect-document",
+              query: { mode: "composite", x: 4, y: 5, width: 1, height: 1 },
+            });
+            return [tree.layers.length, tree.layers.at(-1).visible, ...new Uint8Array(pixel.rawBytes)];
+          };
+          const result = [await inspect()];
+          for (const action of ["undo", "undo", "redo", "redo"]) {
+            await session.submit({ action });
+            result.push(await inspect());
+          }
+          return result;
+        });
+        const hidden = [2, false, 5, 6, 7, 255];
+        const visible = [2, true, 2, 3, 4, 255];
+        assert.deepEqual(replay, [visible, hidden, [1, true, 5, 6, 7, 255], hidden, visible]);
+        console.log("Compact raster join retained recovery layer undo and redo");
       } finally {
         await author.close();
       }

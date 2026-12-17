@@ -626,6 +626,7 @@ test("Document worker transfers checkpoints and disconnects a stalled consumer",
 });
 
 test("Established documents survive long outages, expire stale requests and stop on denial", async (t) => {
+  const progress = [];
   const vm = require("node:vm");
   const sockets = [], timers = new Map(), states = [], failures = [];
   const document = new EventTarget();
@@ -641,10 +642,10 @@ test("Established documents survive long outages, expire stale requests and stop
       this.readyState = 3;
       this.onclose({ code });
     }
-    join() {
+    join(saved = 0) {
       this.onopen();
       const data = Buffer.from(JSON.stringify({
-        type: "joined", generation: "test", snapshotRevision: 2, revision: 2,
+        type: "joined", generation: "test", snapshotRevision: 2, revision: 2, saved, watchExports: true,
         chain: "verified", head: "verified", changes: [],
       }));
       const bytes = new Uint8Array(4 + data.byteLength);
@@ -670,12 +671,15 @@ test("Established documents survive long outages, expire stale requests and stop
   };
   const rpc = exports.openDocumentTransport(
     { url: "ws://localhost/", document: "a", token: "key",
+      onProgress: ({ revision, saved, pending }) => progress.push([revision, saved, pending]),
       onConnection: (s, terminal) => states.push([s, terminal]) },
     () => {}, e => failures.push(e.message), true
   );
   t.after(() => rpc.close());
   sockets[0].join();
   await rpc.ready;
+  assert.equal(sockets[0].sent[0].watchExports, true);
+  assert.deepEqual(progress, [[2, 0, 2]]);
   const expired = rpc.request({ action: "save" }, 2, "stale");
   sockets[0].close(1006);
   await flush();
@@ -695,12 +699,15 @@ test("Established documents survive long outages, expire stale requests and stop
   network.dispatchEvent(new Event("online"));
   assert.equal(sockets.length, 9);
   const ws = sockets.at(-1);
-  ws.join();
+  ws.join(1);
   await flush();
+  assert.deepEqual(progress.at(-1), [2, 1, 1]);
   assert.deepEqual(ws.sent[0].resume, { generation: "test", revision: 2, chain: "verified" });
   assert.deepEqual(ws.sent.slice(1).map(op => op.id), ["fresh"]);
+  ws.onmessage({ data: JSON.stringify({ type: "exported", saved: 2 }) });
   ws.onmessage({ data: JSON.stringify({ type: "reply", id: "fresh", saved: 2 }) });
   assert.equal((await saved).saved, 2);
+  assert.deepEqual(progress.at(-1), [2, 2, 0]);
   assert.equal(timers.size, 0);
   assert.equal(failures.length, 0);
   ws.close(1008);

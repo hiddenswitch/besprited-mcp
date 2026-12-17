@@ -120,6 +120,8 @@ Use a matching Besprited source build and follow its server/README.md for privat
 
 Browser hosts call `connectDocumentIframe` with the same operation interface in both modes.
 
+Set `endpoint.onProgress` to receive `{ revision, saved, pending }` on a shared join, verified commits, peer exports and reconnect. The server must support the optional `watchExports` join flag. The pending count covers committed changes since the last project export. Keep local drafts separate and hide cached counts when `onConnection` reports offline.
+
 ```ts
 const session = await connectDocumentIframe(iframe, shared
   ? { transport: "network", endpoint: { url, document: documentId, token }, onError }

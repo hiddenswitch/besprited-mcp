@@ -782,6 +782,7 @@ export interface DocumentEndpoint {
   token: string;
   onDraft?: (draft: DocumentDraft, discard: () => Promise<void>) => void;
   onConnection?: (state: "online" | "offline", terminal?: boolean) => void;
+  onProgress?: (progress: { revision: number; saved: number; pending: number }) => void;
 }
 interface DocumentCommit extends VerifiedPayload {
   chain: string;
@@ -912,6 +913,13 @@ export function openDocumentTransport(
     throw new Error("Remote documents require WSS");
   let generation = "";
   let cursor = 0;
+  let saved: number | undefined;
+  function reportProgress(value: number) {
+    if (!Number.isSafeInteger(value) || value < 0 || value > cursor || value < (saved ?? 0))
+      throw new Error("Invalid exported revision");
+    saved = value;
+    endpoint.onProgress?.({ revision: cursor, saved, pending: cursor - saved });
+  }
   let closed = false;
   let connected = false;
   let attempts = 0;
@@ -998,6 +1006,7 @@ export function openDocumentTransport(
           token: endpoint.token,
           verified: true,
           headless,
+          watchExports: !!endpoint.onProgress,
           resume: generation ? { generation, revision: cursor, chain } : undefined,
         }),
       );
@@ -1050,11 +1059,17 @@ export function openDocumentTransport(
             generation = data.generation;
             connected = true;
             attempts = 0;
+            if (endpoint.onProgress && data.watchExports === true) reportProgress(data.saved);
+            else saved = undefined;
             if (!resuming) resolveJoin(data);
             if (ws.readyState === WebSocket.OPEN) pending.forEach((p) => ws.send(p.wire));
             endpoint.onConnection?.("online");
-          } else if (data.type === "commit" && connected) await change(data);
-          else if (data.type === "reply") {
+          } else if (data.type === "commit" && connected) {
+            await change(data);
+            if (!closed && saved !== undefined) reportProgress(saved);
+          } else if (data.type === "exported" && connected && saved !== undefined) {
+            reportProgress(data.saved);
+          } else if (data.type === "reply") {
             const p = pending.get(data.id);
             pending.delete(data.id);
             if (data.error && Number.isSafeInteger(data.recoveryRevision))

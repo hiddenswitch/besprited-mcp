@@ -671,6 +671,39 @@ async function test() {
     }
     assert.equal(await workshop.locator("iframe").count(), 2);
     assert.equal(await workshop.locator("aside").textContent(), "");
+    const progress = (revision, saved) => workshop.waitForFunction(
+      ([revision, saved]) => {
+        const line = document.querySelector("#revisions");
+        return !line.hidden && line.textContent ===
+          `Revision ${revision} · Saved ${saved} · ${revision - saved} pending`;
+      },
+      [revision, saved],
+      { timeout: 10000 },
+    );
+    await progress(0, 0);
+    // A different author changes a hidden document, then saves it
+    // while we watch. Neither event should affect the other tab.
+    const peer = require("../dist/browser").openDocumentTransport(
+      { ...endpoints[2], document: "components" }, () => {}, () => {}, true,
+    );
+    try {
+      await peer.ready;
+      await peer.request({ action: "structure", kind: "add-layer", name: "Private export test" }, 0);
+      await workshop.waitForFunction(() => sessions.get("components").progress?.revision === 1);
+      await progress(0, 0);
+      await workshop.click("[data-doc=components]");
+      await progress(1, 0);
+      await peer.request({ action: "save" }, 1);
+      await progress(1, 1);
+      await peer.request({ action: "undo", steps: 1 }, 1);
+      await progress(2, 1);
+      await peer.request({ action: "save" }, 2);
+      await progress(2, 2);
+      await workshop.click("[data-doc=kitchen]");
+      await progress(0, 0);
+    } finally {
+      peer.close();
+    }
     await workshop.click("#structure");
     await workshop.fill('[name="titleText"]', "Private smoke layer");
     await workshop.click("dialog button:not([type])");
@@ -679,12 +712,14 @@ async function test() {
       null,
       { timeout: 10000 },
     );
+    await progress(1, 0);
     await workshop.click("#save");
     await workshop.waitForFunction(
       () => document.querySelector("output").textContent === "Saved revision 1",
       null,
       { timeout: 10000 },
     );
+    await progress(1, 1);
     await viewer.waitForFunction(
       () => document.querySelector("output").textContent.endsWith("revision 1"),
       null,
@@ -738,6 +773,7 @@ async function test() {
       null,
       { timeout: 10000 },
     );
+    assert.ok(await workshop.locator("#revisions").isHidden());
     assert.ok(await workshop.locator("#save").isDisabled());
     replaceConfig(originalConfig);
     await workshop.click("[data-doc=kitchen]");

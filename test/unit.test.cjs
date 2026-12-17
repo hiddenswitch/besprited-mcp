@@ -717,6 +717,33 @@ test("Established documents survive long outages, expire stale requests and stop
   assert.equal(timers.size, 0);
   network.dispatchEvent(new Event("online"));
   assert.equal(sockets.length, 9);
+
+  await t.test("Export gaps discard queued replies and stop after a replay without progress", async () => {
+    const errors = [];
+    const peer = exports.openDocumentTransport(
+      { url: "ws://localhost/", document: "a", token: "key", onProgress: () => {} },
+      () => {}, e => errors.push(e.message), true,
+    );
+    const first = sockets.at(-1);
+    first.join(1);
+    await peer.ready;
+    const save = peer.request({ action: "save" }, 2, "barrier");
+    const rejected = assert.rejects(save, /revision gap/);
+    first.onmessage({ data: JSON.stringify({ type: "exported", saved: 3 }) });
+    first.onmessage({ data: JSON.stringify({ type: "reply", id: "barrier", saved: 2 }) });
+    await flush();
+    fire(250);
+    const next = sockets.at(-1);
+    next.join(1);
+    await flush();
+    assert.deepEqual(next.sent[0].resume, { generation: "test", revision: 2, chain: "verified" });
+    assert.deepEqual(next.sent[1], first.sent[1]);
+    next.onmessage({ data: JSON.stringify({ type: "exported", saved: 3 }) });
+    await rejected;
+    await flush();
+    assert.deepEqual(errors, ["Document replay did not resolve a revision gap"]);
+    assert.equal(timers.size, 0);
+  });
 });
 
 test("paint inherits a single color choice through tool, batch and pixel defaults", () => {

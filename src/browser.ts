@@ -992,6 +992,7 @@ export function openDocumentTransport(
     }
   }
   let chain = "";
+  let gapAt = -1;
   let incoming = Promise.resolve();
   let queued = 0;
   async function hash(bytes: Uint8Array<ArrayBuffer>) {
@@ -1015,6 +1016,7 @@ export function openDocumentTransport(
     cancelRetry();
     if (closed) return;
     const ws = (socket = newSocket());
+    let discarded = false;
     const timer = setTimeout(() => ws.close(), 15000);
     ws.onopen = () =>
       ws.send(
@@ -1037,7 +1039,7 @@ export function openDocumentTransport(
       incoming = incoming
         .then(async () => {
           --queued;
-          if (closed || ws !== socket) return;
+          if (closed || discarded || ws !== socket) return;
           let data;
           if (event.data instanceof ArrayBuffer) {
             const size = new DataView(event.data).getUint32(0);
@@ -1047,6 +1049,21 @@ export function openDocumentTransport(
             if (data.type !== "joined") throw new Error("Unexpected binary message");
             data.bytes = event.data.slice(4 + size);
           } else data = JSON.parse(event.data);
+          // The server queues each commit before any reply or export that
+          // references it. Ignore the entire remaining stream after a gap,
+          // including queued acknowledgments. Resume from the verified prefix
+          // and let the original operation IDs reconcile pending requests.
+          const announced = data.type === "commit" ? data.revision - 1
+            : data.type === "exported" ? data.saved
+            : data.type === "reply" ? data.revision : undefined;
+          if (connected && Number.isSafeInteger(announced) && announced > cursor) {
+            if (gapAt === cursor) throw new Error("Document replay did not resolve a revision gap");
+            gapAt = cursor;
+            discarded = true;
+            connected = false;
+            ws.close();
+            return;
+          }
           if (data.type === "joined" && !connected) {
             clearTimeout(timer);
             const resuming = !!generation;
@@ -1087,7 +1104,7 @@ export function openDocumentTransport(
             if (!closed && saved !== undefined) reportProgress(saved);
           } else if (data.type === "exported" && connected && saved !== undefined) {
             reportProgress(data.saved);
-          } else if (data.type === "reply") {
+          } else if (data.type === "reply" && connected) {
             const p = pending.get(data.id);
             pending.delete(data.id);
             if (data.error && Number.isSafeInteger(data.recoveryRevision))

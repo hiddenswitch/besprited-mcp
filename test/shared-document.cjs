@@ -691,6 +691,11 @@ async function test() {
           }
           set onmessage(callback) {
             super.onmessage = event => {
+              if (this.peer && window.dropCommit && typeof event.data.data === "string" &&
+                  JSON.parse(event.data.data).type === "commit") {
+                window.dropCommit = false;
+                return;
+              }
               if (this.peer && window.loseReply && typeof event.data.data === "string") {
                 const reply = JSON.parse(event.data.data);
                 if (reply.type === "reply" && reply.id === window.loseReply) {
@@ -987,6 +992,32 @@ async function test() {
         assert.equal((await artist.getStatus()).revision, committed);
         assert.deepEqual(await readBurst(), [17,17,170,255,68,34,17,255]);
         console.log("Reload reconciled the lost receipt and preserved drawing order for two unsent strokes");
+        // A receipt cannot stand in for a missing replica commit.
+        const acknowledged = await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          window.dropCommit = true;
+          const reply = await session.submit({ action: "paint", native: true, frame: 0,
+            pixels: [[0, 10, 12, 0xffaa4444]] });
+          return [reply.revision, session.editor.getRevision()];
+        });
+        assert.deepEqual(acknowledged, [committed + 1, committed + 1]);
+        assert.equal((await artist.getStatus()).revision, committed + 1);
+        // With no pending local request, the next peer commit exposes the gap.
+        await author.evaluate(() => { window.dropCommit = true; });
+        for (const x of [10, 11])
+          await artist.executeOperation({ ...paint, pixels: [{ x, y: 12, rgba: [x, 6, 8, 255] }] });
+        await author.waitForFunction(rev => sessions.get("menu").session.editor.getRevision() === rev,
+          committed + 3, { timeout: 5000 });
+        const pixels = await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          const result = await session.editor.executeOperation({ action: "inspect-document",
+            query: { mode: "layer-raw", target: 0, x: 10, y: 12, width: 2, height: 1 } });
+          return [...new Uint8Array(result.rawBytes)];
+        });
+        assert.deepEqual(pixels, [10,6,8,255,11,6,8,255]);
+        assert.deepEqual(pixels, await readBurst());
+        assert.equal(await author.locator("aside a[download]").count(), 2);
+        console.log("Missing local and peer commits replayed before acknowledgment and convergence");
       } finally {
         await author.close();
       }

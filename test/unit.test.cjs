@@ -907,3 +907,34 @@ test("comparison sheets reject a document switch at the same revision", async ()
   assert.match(result.content[0].text, /Document changed/);
   assert.equal(result.content.some(c => c.type === "image"), false);
 });
+
+test("copy pins source bytes and sends one guarded destination paint", async () => {
+  const options = {
+    sourceRevision: 8, sourceFrame: 2, x: 7, y: 9, width: 2, height: 1,
+    expectedRevision: 11, frame: 0, layer: 4, destX: 22, destY: 12,
+  };
+  let writes = 0;
+  const source = async intent => {
+    assert.equal(intent.expectedRevision, 8);
+    assert.deepEqual(intent.query, { mode: "composite", frame: 2, x: 7, y: 9, width: 2, height: 1 });
+    return {
+      revision: 8, data: { frame: 2, rect: intent.query },
+      rawBase64: Buffer.from([255, 128, 4, 191, 0, 0, 0, 0]).toString("base64"),
+    };
+  };
+  const destination = async intent => {
+    writes++;
+    assert.deepEqual(intent, {
+      action: "paint", native: false, expectedRevision: 11, frame: 0,
+      pixels: [[4, 22, 12, 0xbf0480ff], [4, 23, 12, 0]],
+    });
+    return { revision: 12 };
+  };
+  for (const change of [{ revision: 9 }, { rawBase64: "AA==" }, { data: { frame: 1 } }])
+    await assert.rejects(pkg.copySharedRegion(async i => ({ ...await source(i), ...change }), destination, options));
+  await assert.rejects(pkg.copySharedRegion(source, destination, { ...options, width: 256, height: 129 }));
+  assert.equal(writes, 0);
+  assert.deepEqual(await pkg.copySharedRegion(source, destination, options),
+    { sourceRevision: 8, revision: 12, pixels: 2 });
+  assert.equal(writes, 1);
+});

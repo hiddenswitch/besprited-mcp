@@ -132,6 +132,24 @@ session.close();
 
 A shared pixel undo or redo blocked by another author raises `DocumentUndoConflict`. The workshop offers to place the requested inverse on hidden layers. Custom shared iframe hosts can offer the same choice after an explicit user action with `session.submit({ action: "recover", direction: "undo", expectedRevision: error.recoveryRevision })` for undo, or `direction: "redo"` for redo. Keep the original session and direction. A later edit invalidates the offer. The server uses the author's own journal, creates independent copies of the affected frame, and leaves the live composite unchanged. This is a new structural edit with its own undo and clears the author's redo stack. The stdio MCP tools continue to return conflicts without creating layers automatically.
 
+### Copy a shared region
+
+The shared MCP backend exposes `besprited_copy_region`. Connect to the destination. Read the source revision and generation from `besprited_status` on a source connection. Use `besprited_list_layers` on the destination for the target layer and current revision. For example, to replace a 3 × 2 rectangle on layer 7 with the visible composite from Components, use the following arguments with the Board connection.
+
+```json
+{
+  "sourceDocument": "components", "sourceRevision": 4, "sourceFrame": 0,
+  "x": 0, "y": 0, "width": 3, "height": 2,
+  "expectedRevision": 3, "layer": 7, "frame": 0, "destX": 4, "destY": 5
+}
+```
+
+Include `sourceGeneration` from source status to reject a replaced source document even when the revision matches. The connection uses the destination server and credential, requiring read access on the source and edit access on the destination. Both frames and the layer index are zero-based. The source is read once at the exact source revision. The destination receives one guarded, undoable paint of up to 32,768 pixels. Use `besprited_save` separately to export. A later source edit has no effect on the copied pixels.
+
+This is a flattened replacement. Transparent pixels clear ordinary layers. An indexed target requires exact palette colors and uses its own transparency slot. Duplicate source indices, layer structure and metadata are not transferred. An unavailable color or clipped rectangle rejects the entire edit.
+
+### Shared operations
+
 Use the session for writes. Its editor property accesses the local view. Standalone revisions come from the host save callback. Shared revisions count accepted mutations. Shared paint requires an explicit layer index or unique path. Shared undo and redo operate one transaction at a time. Use `besprited_structure` or the `structure` action for layer, group and frame operations. Refresh the layer tree and supply its revision as `expectedRevision` before sending indices. Moving a frame uses the final zero-based destination in `after`. Select the active layer locally through `session.editor` with select alone. Shared visibility and lock changes use `session.executeOperation`. After a successful join, transient outages retry with a delay capped at eight seconds. Returning online or showing the document wakes a pending retry. Each request expires after 30 seconds. A timeout leaves its outcome uncertain, so check the receipt or current revision before retrying a mutation. Expired requests are removed from automatic replay. Policy denials and invalid resume points end the connection. Browser hosts can supply endpoint.onConnection(state, terminal) for reconnect status and endpoint.onDraft to enable encrypted IndexedDB recovery. Provide a download and call the supplied discard function only when the user chooses to remove a draft.
 
 To run the integration test, build with npm run build in a private checkout, activate the server Python environment and set absolute paths for TMPDIR, BESPRITED_DIR (web bundle), DOCUMENT_HOST (server/documents.py), DOCUMENT_WORKER (native executable), ASEPRITE and CHROMIUM. Optionally set TEST_BOARD and TEST_COMPONENTS to private project copies. Run `node test/shared-document.cjs`. The test uses a disposable workspace and loopback port 28792, overridable with TEST_DOCUMENT_PORT.

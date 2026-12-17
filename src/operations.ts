@@ -43,6 +43,23 @@ export const readRevisionSchema = z.object({
   minimumRevision: z.number().int().nonnegative().safe().optional(),
 });
 
+export const regionCopySchema = z.strictObject({
+  sourceDocument: z.string().min(1),
+  sourceGeneration: z.string().min(1).optional(),
+  sourceRevision: z.int().nonnegative(),
+  sourceFrame: index,
+  x: index,
+  y: index,
+  width: z.int().min(1).max(32768),
+  height: z.int().min(1).max(32768),
+  expectedRevision: z.int().nonnegative(),
+  frame: index,
+  layer: index,
+  destX: index,
+  destY: index,
+});
+export type RegionCopyRequest = z.infer<typeof regionCopySchema>;
+
 export const editorActions = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("structure"),

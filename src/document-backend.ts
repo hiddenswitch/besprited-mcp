@@ -1,4 +1,4 @@
-import { openDocumentTransport, type DocumentEndpoint, networkOperations } from "./browser";
+import { copySharedRegion, openDocumentTransport, type DocumentEndpoint, networkOperations } from "./browser";
 import type { BespritedMcpBackend } from "./mcp";
 
 export async function createDocumentBackend(
@@ -16,6 +16,28 @@ export async function createDocumentBackend(
   const initial = await rpc.ready;
   revision = initial.revision;
   return {
+    async copyRegion({ sourceDocument, sourceGeneration, ...options }) {
+      if (!sourceDocument || typeof sourceDocument !== "string" || sourceDocument === endpoint.document)
+        throw new Error("Specify a different source document ID");
+      // Never accept a URL, path or credential from a tool argument.
+      const source = openDocumentTransport(
+        { url: endpoint.url, token: endpoint.token, document: sourceDocument },
+        () => {}, () => {}, true,
+      );
+      try {
+        const joined = await source.ready;
+        if (sourceGeneration !== undefined && joined.generation !== sourceGeneration)
+          throw new Error("Source document replaced");
+        const result = await copySharedRegion(
+          intent => source.request(intent, joined.revision),
+          intent => rpc.request(intent, revision),
+          options,
+        );
+        return { ...result, sourceDocument, sourceGeneration: joined.generation, document: endpoint.document };
+      } finally {
+        source.close();
+      }
+    },
     async getStatus() {
       return {
         document: endpoint.document,

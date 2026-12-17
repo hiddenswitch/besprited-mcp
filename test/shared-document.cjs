@@ -987,6 +987,101 @@ async function test() {
       null,
       { timeout: 10000 },
     );
+    if (process.env.TEST_COPY === "1" || (!process.env.TEST_BOARD && !process.env.TEST_COMPONENTS)) {
+      const src = await createDocumentBackend({ ...endpoints[2], document: "components" });
+      const dest = await createDocumentBackend({ ...endpoints[2], document: "kitchen" });
+      try {
+        const layers = async doc => (await doc.executeOperation({ action: "list-layers" })).data;
+        const layer = (await layers(dest)).layers.find(l => l.name === "Private smoke layer").index;
+        await src.executeOperation({ action: "structure", kind: "add-layer", name: "Copy source", expectedRevision: 2 });
+        const tree = await layers(src);
+        const input = tree.layers.find(l => l.name === "Copy source").index;
+        const pixels = Array.from({ length: 6 }, (_, i) => ({
+          x: i % 3, y: Math.floor(i / 3),
+          ...(tree.indexed ? { paletteIndex: i + 1 } : { rgba: [55, i, 90, 255] }),
+        }));
+        await src.executeOperation({ action: "paint", layer: input, pixels, expectedRevision: 3 });
+        const source = await src.getStatus();
+        const read = async (doc, x, y, onlyLayers) => (await doc.executeOperation({
+          action: "inspect-document", query: { mode: "composite", frame: 0, x, y, width: 3, height: 2, onlyLayers },
+        })).rawBase64;
+        const expected = await read(src, 0, 0);
+        const original = await read(dest, 4, 5, [layer]);
+        assert.notEqual(expected, original);
+        await workshop.click("[data-doc=components]");
+        await progress(4, 4);
+        await workshop.click("[data-doc=kitchen]");
+        await progress(1, 1);
+        await workshop.click("#copy");
+        const dialog = workshop.locator("#copy-dialog");
+        await dialog.locator("[name=layer]").selectOption(String(layer));
+        for (const [name, value] of Object.entries({ width: 3, height: 2, destX: 4, destY: 5 }))
+          await dialog.locator("[name=" + name + "]").fill(String(value));
+        await dialog.locator("[type=submit]").click();
+        await progress(2, 1);
+        assert.equal(await read(dest, 4, 5, [layer]), expected);
+        await workshop.evaluate(() => sessions.get("kitchen").session.submit({ action: "undo" }));
+        await progress(3, 1);
+        assert.equal(await read(dest, 4, 5, [layer]), original);
+        const mcp = new BespritedMcpServer({ backend: dest });
+        const copy = async overrides => (await mcp.handlePayload({
+          jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+            name: "besprited_copy_region", arguments: {
+              sourceDocument: "components", sourceGeneration: source.generation, sourceRevision: 4,
+              sourceFrame: 0, x: 0, y: 0, width: 3, height: 2, destX: 4, destY: 5,
+              layer, frame: 0, expectedRevision: 3, ...overrides,
+            },
+          },
+        })).result;
+        for (const invalid of [{ sourceRevision: 3 }, { sourceGeneration: "old" }, { expectedRevision: 2 },
+                               { x: tree.width - 1 }, { destX: 65535 }, { width: 32769 }, { url: "invalid" }]) {
+          const rejected = await copy(invalid);
+          assert.equal(rejected.isError, true, JSON.stringify(invalid));
+          assert.equal((await dest.getStatus()).revision, 3);
+        }
+        const denied = await createDocumentBackend({ ...endpoints[2], document: "menu", token: viewerToken });
+        try {
+          await assert.rejects(denied.copyRegion({
+            sourceDocument: "components", sourceRevision: 4, sourceFrame: 0,
+            x: 0, y: 0, width: 3, height: 2, destX: 4, destY: 5, frame: 0, layer: 0, expectedRevision: 3,
+          }), /connection closed/i);
+        } finally {
+          await denied.close();
+        }
+        const applied = await copy({});
+        assert.equal(applied.isError, false, JSON.stringify(applied.content));
+        assert.equal(applied.structuredContent.revision, 4);
+        assert.equal(await read(dest, 4, 5, [layer]), expected);
+        assert.equal((await dest.getStatus()).saved, 1);
+        await dest.executeOperation({ action: "save", expectedRevision: 4 });
+        await dest.executeOperation({ action: "undo", steps: 1 });
+        assert.equal(await read(dest, 4, 5, [layer]), original);
+        assert.equal((await src.getStatus()).revision, 4);
+        assert.equal(await read(src, 0, 0), expected);
+        console.log("Workshop and MCP copied six pinned pixels with separate one-step undo");
+        if (process.env.TEST_COPY_LIMIT === "1") {
+          const block = { width: 256, height: 128 };
+          const inspectBlock = async (doc, onlyLayers) => (await doc.executeOperation({
+            action: "inspect-document",
+            query: { mode: "composite", x: 0, y: 0, ...block, onlyLayers },
+          })).rawBase64;
+          const before = await inspectBlock(dest, [layer]);
+          const pixels = await inspectBlock(src);
+          const result = await copy({ ...block, destX: 0, destY: 0, expectedRevision: 5 });
+          assert.equal(result.isError, false, JSON.stringify(result.content));
+          assert.equal(result.structuredContent.pixels, 32768);
+          assert.equal(result.structuredContent.revision, 6);
+          assert.equal(await inspectBlock(dest, [layer]), pixels);
+          await dest.executeOperation({ action: "save", expectedRevision: 6 });
+          assert.equal((await dest.executeOperation({ action: "undo", steps: 1 })).revision, 7);
+          assert.equal(await inspectBlock(dest, [layer]), before);
+          console.log("32,768 pixels matched the source, saved and reversed in one transaction");
+        }
+      } finally {
+        await src.close();
+        await dest.close();
+      }
+    }
     const minutes = Number(process.env.SHARED_SOAK_MINUTES || 0);
     let revision = 15;
     const samples = Number(process.env.SHARED_LATENCY_SAMPLES || 0);

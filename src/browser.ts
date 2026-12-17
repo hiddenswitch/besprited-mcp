@@ -3,6 +3,7 @@ import type {
   EditorAction,
   EditorCommand,
   EditorOperationReply,
+  RegionCopyRequest,
 } from "./operations";
 
 export interface BespritedSaveEvent {
@@ -1457,6 +1458,43 @@ export async function connectSharedIframe(
       editor.close();
     },
   };
+}
+
+export type RegionCopy = Omit<RegionCopyRequest, "sourceDocument" | "sourceGeneration">;
+
+// The source is a single authorized read, pinned before any destination
+// edit. Reuse ordinary paint for replay, palette validation and author undo.
+export async function copySharedRegion(
+  source: (request: DocumentIntent) => Promise<DocumentReply>,
+  destination: (request: DocumentIntent) => Promise<DocumentReply>,
+  options: RegionCopy,
+) {
+  const { sourceRevision, sourceFrame, x, y, width, height, expectedRevision, frame, layer, destX, destY } = options;
+  if (![sourceRevision, expectedRevision].every(v => Number.isSafeInteger(v) && v >= 0) ||
+      ![sourceFrame, x, y, width, height, frame, layer, destX, destY].every(
+        v => Number.isSafeInteger(v) && v >= 0 && v <= 65535
+      ) || !width || !height || width * height > 32768)
+    throw new Error("Invalid copy coordinates or revisions. Copy 1 to 32,768 pixels.");
+  const result = await source({
+    action: "inspect",
+    expectedRevision: sourceRevision,
+    query: { mode: "composite", frame: sourceFrame, x, y, width, height },
+  });
+  const rect = result.data?.rect as Record<string, unknown> | undefined;
+  if (result.revision !== sourceRevision || result.data?.frame !== sourceFrame ||
+      rect?.x !== x || rect.y !== y || rect.width !== width || rect.height !== height)
+    throw new Error("Source revision, frame or rectangle unavailable");
+  const rgba = atob(result.rawBase64 ?? "");
+  if (rgba.length !== 4 * width * height) throw new Error("Incomplete source pixels");
+  const pixels: DocumentPixel[] = [];
+  for (let i = 0; i < width * height; i++) {
+    const offset = 4 * i;
+    const color = (rgba.charCodeAt(offset) | (rgba.charCodeAt(offset + 1) << 8) |
+      (rgba.charCodeAt(offset + 2) << 16) | (rgba.charCodeAt(offset + 3) << 24)) >>> 0;
+    pixels.push([layer, destX + i % width, destY + Math.floor(i / width), color]);
+  }
+  const reply = await destination({ action: "paint", expectedRevision, frame, pixels, native: false });
+  return { revision: reply.revision, sourceRevision, pixels: pixels.length };
 }
 
 type DocumentOperation = (action: EditorAction) => Promise<{

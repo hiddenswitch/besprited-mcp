@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { PatchReviews, reviewOptions } from "./preview";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +27,8 @@ import {
   paintDefault,
   parseEditorAction,
   readRevisionSchema,
+  regionCopySchema,
+  type RegionCopyRequest,
   rgbaTupleSchema,
 } from "./operations";
 import { callBespritedUnixSocket } from "./playwright";
@@ -72,6 +75,10 @@ type ReviewOperations = Pick<PatchReviews, "preview" | "apply">;
 
 export interface BespritedMcpBackend {
   reviews?: ReviewOperations;
+  copyRegion?(options: RegionCopyRequest): Promise<{
+    document: string; sourceDocument: string; sourceGeneration: string;
+    sourceRevision: number; revision: number; pixels: number;
+  }>;
   executeOperation(action: EditorAction): Promise<BespritedOperationExecutionResult>;
   openFile?(
     filePath: string,
@@ -189,6 +196,12 @@ const PAINT_BATCHES = {
 const readRevisions = {
   expectedRevision: { type: "integer", minimum: 0, description: "Require exactly this revision." },
   minimumRevision: { type: "integer", minimum: 0, description: "Reject revisions below this value." },
+};
+
+const copyTool = {
+  name: "besprited_copy_region",
+  description: "Replace a rectangle in the current shared document with the visible composite of another authorized document, including transparent pixels. Use zero-based frames and layer. Both revisions are required. One undo step, up to 32,768 pixels. Call besprited_save separately to export.",
+  inputSchema: z.toJSONSchema(regionCopySchema),
 };
 
 const TOOL_DESCRIPTORS = [
@@ -887,7 +900,7 @@ export class BespritedMcpServer {
         return {
           jsonrpc: "2.0",
           id: req.id ?? null,
-          result: { tools: TOOL_DESCRIPTORS },
+          result: { tools: this.backend.copyRegion ? [...TOOL_DESCRIPTORS, copyTool] : TOOL_DESCRIPTORS },
         };
       }
 
@@ -1836,6 +1849,14 @@ export class BespritedMcpServer {
         };
       }
 
+      if (toolName === copyTool.name && this.backend.copyRegion) {
+        const result = await this.backend.copyRegion(regionCopySchema.parse(args));
+        return {
+          isError: false,
+          structuredContent: result,
+          content: [{ type: "text", text: `Copied ${result.pixels} pixels at revision ${result.revision}. Save to export.` }],
+        };
+      }
       if (toolName === "besprited_capture_region") return await this.handleCaptureRegion(args);
       if (toolName === "besprited_review_notes") return await this.handleReviewNotes(args);
       if (toolName === "besprited_probe_pixels") return await this.handleProbePixels(args);

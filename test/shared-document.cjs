@@ -770,13 +770,37 @@ async function test() {
     });
     const discard = workshop.getByRole("button", { name: "Discard draft" });
     await discard.waitFor({ timeout: 5000 });
+    // A damaged neighboring ciphertext must not hide the good draft.
+    const draftKeys = (damage) => workshop.evaluate(async (damage) => {
+      const db = await new Promise((resolve, reject) => {
+        const open = indexedDB.open("besprited-drafts");
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction("strokes", damage ? "readwrite" : "readonly");
+          const store = tx.objectStore("strokes");
+          const keys = store.getAllKeys();
+          keys.onsuccess = () => {
+            if (!damage) return;
+            const prefix = keys.result[0].split("/")[0];
+            store.put({ iv: new Uint8Array(12), encrypted: new ArrayBuffer(16) }, prefix + "/!");
+          };
+          tx.oncomplete = () => resolve(keys.result);
+          tx.onabort = () => reject(tx.error);
+        });
+      } finally {
+        db.close();
+      }
+    }, damage);
+    const [goodKey] = await draftKeys(true);
     await workshop.reload();
     await workshop.fill("#key", endpoints[0].token);
     await workshop.click("form button");
     await discard.waitFor({ timeout: 10000 });
     assert.ok((await workshop.locator("aside a").getAttribute("download")).startsWith("kitchen-"));
-    await discard.click();
-    await discard.waitFor({ state: "detached", timeout: 5000 });
+    assert.match(await workshop.locator("aside").textContent(), /Unreadable drafts retained.*1/);
     await workshop.waitForFunction(() => !document.querySelector("#save").disabled, null, {
       timeout: 10000,
     });
@@ -806,6 +830,12 @@ async function test() {
       timeout: 10000,
     });
     assert.equal(await workshop.locator("iframe").count(), 1);
+    // A fresh replica must rebind the restored draft to its new database handle.
+    assert.equal(await discard.count(), 1);
+    await discard.click();
+    await discard.waitFor({ state: "detached", timeout: 5000 });
+    assert.deepEqual(await draftKeys(false), [goodKey.split("/")[0] + "/!"]);
+    console.log("Restored one draft across reauthorization and retained the damaged record");
     await workshop.click("#save");
     await workshop.waitForFunction(
       () => document.querySelector("output").textContent === "Saved revision 1",

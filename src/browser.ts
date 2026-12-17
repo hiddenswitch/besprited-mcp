@@ -1207,15 +1207,21 @@ async function draftStore(endpoint: DocumentEndpoint) {
         s.getAll(IDBKeyRange.bound(prefix, prefix + "\uffff")),
       );
       const drafts: DocumentDraft[] = [];
-      for (const { iv, encrypted } of values) {
-        const bytes = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv, additionalData: scope },
-          key,
-          encrypted,
-        );
-        drafts.push(JSON.parse(new TextDecoder().decode(bytes)));
+      let unreadable = 0;
+      for (const value of values) {
+        try {
+          const bytes = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: value.iv, additionalData: scope },
+            key,
+            value.encrypted,
+          );
+          drafts.push(JSON.parse(new TextDecoder().decode(bytes)));
+        } catch {
+          // Keep the original record. Other strokes have independent IVs and tags.
+          unreadable++;
+        }
       }
-      return drafts;
+      return { drafts, unreadable };
     },
     remove: (id: string) => transact("readwrite", (s) => s.delete(prefix + id)),
     close: () => db.close(),
@@ -1332,7 +1338,10 @@ export async function connectSharedIframe(
     if (!endpoint.onDraft) return;
     try {
       drafts = await draftStore(endpoint);
-      for (const draft of await drafts.list()) {
+      const records = await drafts.list();
+      if (records.unreadable)
+        onError(new Error(`Unreadable drafts retained in browser storage: ${records.unreadable}`));
+      for (const draft of records.drafts) {
         if (draft.generation === initial.generation) {
           const receipt = await transport.request({ action: "receipt", op: draft.id }, revision);
           if (receipt.duplicate) {

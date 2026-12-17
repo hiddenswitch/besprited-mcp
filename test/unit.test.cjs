@@ -24,6 +24,28 @@ test("standalone host carries validated V4 colors and supports older editors", (
   assert.throws(() => hostPayload({ action: "paint", batches: [full, full, full] }, true), /32768/);
 });
 
+test("large V4 host paints survive compression and browser decoding", async () => {
+  const { hostPayload, runHostOperation } = require("../dist/paint-transport.js");
+  const run = require("node:vm").runInNewContext('(' + runHostOperation.toString() + ')', {
+    window: { __runBespritedOperation: action => action },
+    Blob, Response, DecompressionStream, atob, Uint8Array: class extends Uint8Array {
+      static fromBase64 = undefined;
+    },
+  });
+  const action = pkg.parseEditorAction({
+    action: "paint", layerPath: "Grüppe/灯", paletteIndex: 42,
+    pixels: Array.from({ length: 9295 }, (_, i) => [i % 128, i >> 7]),
+  });
+  const raw = hostPayload(action, true);
+  const packed = hostPayload(action, true, true);
+  assert.ok(packed.gzipV4.length < raw.paintV4.length);
+  assert.equal((await run(packed)).paintV4, raw.paintV4);
+  assert.equal(await run(raw), raw);
+  assert.equal((await run(hostPayload(action, false, true))).pixels.length, 9295);
+  await assert.rejects(run({ gzipV4: "YQ==" }));
+});
+
+
 test("editorActions validates capture, paint, undo, redo, save and shorthand pixels", () => {
   assert.deepEqual(pkg.parseEditorAction({ action: "capture" }), { action: "capture" });
   assert.deepEqual(pkg.parseEditorAction({ action: "save" }), { action: "save" });

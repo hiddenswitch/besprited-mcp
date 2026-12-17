@@ -1,5 +1,5 @@
 import { PatchReviews } from "./preview";
-import { hostPayload } from "./paint-transport";
+import { hostPayload, runHostOperation } from "./paint-transport";
 import { sameCheckpoint } from "./checkpoint-content";
 import fs from "node:fs";
 import { createCheckpointUploader } from "./checkpoint";
@@ -150,6 +150,7 @@ export async function launchBespritedPlaywrightHost(
   let mountKey = "";
   let mountId = "";
   let paintV4 = false;
+  let gzipPaint = false;
   let previousCheckpoint: Buffer | undefined;
 
   const hostHtml = `<!doctype html>
@@ -447,6 +448,7 @@ export async function launchBespritedPlaywrightHost(
           ).__mountBespritedDocument(b64 as string, timeoutMs as number, key as string),
         [bytes.toString("base64"), operationTimeoutMs, mountKey]
       );
+      gzipPaint = paintV4 && await page.evaluate(() => typeof DecompressionStream === "function");
 
       // Wait deterministically until Besprited's UI thread activates /tmp/project.aseprite
       // and finishes its 5-tick (~100 ms) Tabs::ANI_ADDING_TAB slide-in animation.
@@ -513,25 +515,10 @@ export async function launchBespritedPlaywrightHost(
       const rpcId = watchdog.beginRpc(validated.action, source);
       let nodeTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const payload = hostPayload(validated, paintV4);
+        const payload = hostPayload(validated, paintV4, gzipPaint);
         const runSingleAttempt = () =>
           Promise.race([
-            page.evaluate(
-              (act) =>
-                (
-                  window as unknown as {
-                    __runBespritedOperation: (
-                      a: EditorAction
-                    ) => Promise<{
-                      png: string;
-                      rawBase64?: string;
-                      data?: Record<string, unknown>;
-                      revision?: number;
-                    }>;
-                  }
-                ).__runBespritedOperation(typeof act === "string" ? JSON.parse(act) : act),
-              payload
-            ),
+            page.evaluate(runHostOperation, payload),
             new Promise<never>((_, reject) => {
               nodeTimer = setTimeout(() => {
                 reject(

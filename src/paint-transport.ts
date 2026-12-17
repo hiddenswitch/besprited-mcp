@@ -1,8 +1,9 @@
+import { gzipSync } from "node:zlib";
 import type { EditorAction } from "./operations";
 
 // Called after parseEditorAction has resolved batch defaults and validated
 // coordinates, channels and paths. Keep the document engine's V4 format.
-export function hostPayload(action: EditorAction, paintV4: boolean) {
+export function hostPayload(action: EditorAction, paintV4: boolean, gzip = false) {
   if (action.action !== "paint") return action;
   // Avoid Playwright's per-object serialization even with older bundles.
   if (!paintV4) return JSON.stringify(action);
@@ -25,5 +26,32 @@ export function hostPayload(action: EditorAction, paintV4: boolean) {
       }
     }
   }
-  return { action: "paint" as const, paintV4: lines.join("\n") };
+  const body = lines.join("\n");
+  // Keep large strings out of the browser's synchronous DevTools parser.
+  if (gzip && body.length >= 16384) {
+    const compressed = gzipSync(body, { level: 1 }).toString("base64");
+    if (compressed.length < body.length) return { gzipV4: compressed };
+  }
+  return { action: "paint" as const, paintV4: body };
+}
+
+// Playwright serializes this function into the page. Keep it self-contained.
+export async function runHostOperation(payload: ReturnType<typeof hostPayload>) {
+  const host = window as unknown as {
+    __runBespritedOperation: (action: EditorAction | { action: "paint"; paintV4: string }) => Promise<{
+      png: string;
+      rawBase64?: string;
+      data?: Record<string, unknown>;
+      revision?: number;
+    }>;
+  };
+  if (typeof payload === "string") return host.__runBespritedOperation(JSON.parse(payload));
+  if ("gzipV4" in payload && payload.gzipV4 !== undefined) {
+    const base64 = Uint8Array as typeof Uint8Array & { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> };
+    const bytes = base64.fromBase64?.(payload.gzipV4) ??
+      Uint8Array.from(atob(payload.gzipV4), c => c.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return host.__runBespritedOperation({ action: "paint", paintV4: await new Response(stream).text() });
+  }
+  return host.__runBespritedOperation(payload);
 }

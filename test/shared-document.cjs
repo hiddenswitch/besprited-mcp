@@ -439,6 +439,15 @@ async function test() {
     // A read-only viewer should see the authoritative frame without
     // downloading WASM, joining a Board or acquiring editing rights.
     const spectator = await (peerBrowser ?? browser).newPage();
+    await spectator.addInitScript(() => {
+      const NativeSocket = window.WebSocket;
+      window.WebSocket = class extends NativeSocket {
+        constructor(...args) {
+          super(...args);
+          window.viewerSocket = this;
+        }
+      };
+    });
     const assets = [];
     spectator.on("request", request => assets.push(request.url()));
     const menuEndpoint = { ...endpoints[2], document: "menu" };
@@ -458,6 +467,11 @@ async function test() {
         assert.deepEqual(displayed.data, PNG.sync.read(Buffer.from(actual.png, "base64")).data);
       };
       await verifyViewer(0);
+      // Renewal without a new revision should still clear the offline
+      // indicator and keep the previously decoded frame visible.
+      await spectator.evaluate(() => window.viewerSocket.close(1000));
+      await spectator.waitForFunction(() => document.querySelector("output").textContent.includes("disconnected"));
+      await verifyViewer(0);
       assert.equal(await spectator.locator("iframe").count(), 0);
       assert.equal(await spectator.locator("[data-doc]").count(), 1);
       assert.ok(await spectator.locator("#save").isHidden());
@@ -465,7 +479,19 @@ async function test() {
       const paint = { action: "paint", layer: 0, pixels: [{ x: 4, y: 5, rgba: [2, 3, 4, 255] }] };
       await assert.rejects(guest.executeOperation(paint));
       await assert.rejects(guest.executeOperation({ action: "save" }));
+      // A revision notification can precede decoding by several frames.
+      await spectator.evaluate(() => {
+        const image = document.querySelector("main img");
+        const decode = image.decode.bind(image);
+        image.decode = async () => {
+          await new Promise(resolve => { window.releaseDecode = resolve; });
+          await decode();
+        };
+      });
       await artist.executeOperation({ ...paint, expectedRevision: 0 });
+      await spectator.waitForFunction(() => !!window.releaseDecode);
+      assert.match(await spectator.locator("output").textContent(), /revision 0$/);
+      await spectator.evaluate(() => window.releaseDecode());
       await verifyViewer(1);
     } finally {
       await spectator.close();

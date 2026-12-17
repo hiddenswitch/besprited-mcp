@@ -43,6 +43,7 @@ export interface BespritedIframeConnection {
   getRevision(): number | undefined;
   setRevision(revision: number): void;
   isConversionRequired(): boolean;
+  supportsPaintV4?(): boolean;
   waitUntilReady(): Promise<void>;
   executeOperation(command: EditorAction | EditorCommand): Promise<BespritedOperationFrame>;
   close(): void;
@@ -231,6 +232,7 @@ export function connectBespritedIframe(
   let closed = false;
   let isReady = false;
   let binaryCommits = false;
+  let paintV4 = false;
   let resolveReady!: () => void;
   let rejectReady!: (err: Error) => void;
   const readyPromise = new Promise<void>((res, rej) => {
@@ -270,6 +272,7 @@ export function connectBespritedIframe(
         return;
       }
       binaryCommits = !!options.onDocumentIntent && data.binaryCommits === true;
+      paintV4 = !options.onDocumentIntent && data.paintV4 === true;
       const bytes = options.initial.slice(0);
       port.postMessage({ type: "open", bytes, ...(options.onDocumentIntent ? { shared: true } : {}) }, [bytes]);
       isReady = true;
@@ -516,6 +519,9 @@ export function connectBespritedIframe(
     },
     isConversionRequired() {
       return conversionRequired;
+    },
+    supportsPaintV4() {
+      return paintV4;
     },
     waitUntilReady() {
       return readyPromise;

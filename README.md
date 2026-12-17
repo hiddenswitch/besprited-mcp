@@ -39,6 +39,8 @@ All inspection tools composite or read directly from the in-memory sprite under 
 
 ### Option A: Single-Process Managed Playwright MCP (`.mcp.json`)
 
+The managed host checks each mounted editor for V4 paint support. With a matching editor it validates and encodes the pixel batches in Node before sending them through Playwright. Older editors receive the same validated pixels as ordinary objects after a JSON transfer. Clients keep using `besprited_paint`. Revision and mount checks run before either transfer, and the editor still resolves layers and palette colors. Shared sessions continue to submit edits to the document server.
+
 The managed host transfers checkpoints of 256 KiB or larger to a dedicated browser worker for upload. It reuses that worker for later saves. If worker creation is unavailable, the host uploads directly. The receiver verifies the current mount, save kind and ASE header before replacing the destination. A save succeeds only after the server reports the new revision. A lost response can leave the result uncertain. Check the file and current revision before retrying. The host never automatically replays a failed upload.
 
 This configuration lets the MCP server manage Chromium directly.

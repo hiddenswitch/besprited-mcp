@@ -9,6 +9,21 @@ const { MessageChannel } = require("node:worker_threads");
 
 const pkg = require("../dist/index.js");
 
+test("standalone host carries validated V4 colors and supports older editors", () => {
+  const { hostPayload } = require("../dist/paint-transport.js");
+  const action = pkg.parseEditorAction({
+    action: "paint", paletteIndex: 42, batches: [
+      { layerPath: "Grüppe/灯", pixels: [[0, 2], { x: 1, y: 2, rgba: [255,255,255,255] }] },
+      { layer: 3, pixels: [{ x: 2, y: 2, paletteIndex: 0 }, { x: 3, y: 2, rgba: [1,2,3,0] }] },
+    ],
+  });
+  assert.deepEqual(JSON.parse(hostPayload(action, false)), action);
+  assert.equal(hostPayload(action, true).paintV4,
+    "V4 -1 2\n-1 2\nGrüppe/灯\n0 2 42 1\n1 2 4294967295 0\n3 2\n\n2 2 0 1\n3 2 197121 0");
+  const full = { pixels: Array(16384).fill(action.batches[0].pixels[0]) };
+  assert.throws(() => hostPayload({ action: "paint", batches: [full, full, full] }, true), /32768/);
+});
+
 test("editorActions validates capture, paint, undo, redo, save and shorthand pixels", () => {
   assert.deepEqual(pkg.parseEditorAction({ action: "capture" }), { action: "capture" });
   assert.deepEqual(pkg.parseEditorAction({ action: "save" }), { action: "save" });

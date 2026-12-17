@@ -1,4 +1,5 @@
 import { PatchReviews } from "./preview";
+import { hostPayload } from "./paint-transport";
 import { sameCheckpoint } from "./checkpoint-content";
 import fs from "node:fs";
 import { createCheckpointUploader } from "./checkpoint";
@@ -148,6 +149,7 @@ export async function launchBespritedPlaywrightHost(
   let conversionRequired = false;
   let mountKey = "";
   let mountId = "";
+  let paintV4 = false;
   let previousCheckpoint: Buffer | undefined;
 
   const hostHtml = `<!doctype html>
@@ -238,6 +240,7 @@ export async function launchBespritedPlaywrightHost(
     await conn.waitUntilReady();
     if (openError) throw new Error(openError);
     activeConnection = conn;
+    return conn.supportsPaintV4() === true;
   };
   window.__bytesToBase64 = (buffer) => {
     if (!buffer || !buffer.byteLength) return "";
@@ -435,11 +438,11 @@ export async function launchBespritedPlaywrightHost(
       lastSaveKind = undefined;
       lastSavedPath = undefined;
 
-      await page.evaluate(
+      paintV4 = await page.evaluate(
         ([b64, timeoutMs, key]) =>
           (
             window as unknown as {
-              __mountBespritedDocument: (b: string, t: number, k: string) => Promise<void>;
+              __mountBespritedDocument: (b: string, t: number, k: string) => Promise<boolean>;
             }
           ).__mountBespritedDocument(b64 as string, timeoutMs as number, key as string),
         [bytes.toString("base64"), operationTimeoutMs, mountKey]
@@ -510,6 +513,7 @@ export async function launchBespritedPlaywrightHost(
       const rpcId = watchdog.beginRpc(validated.action, source);
       let nodeTimer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const payload = hostPayload(validated, paintV4);
         const runSingleAttempt = () =>
           Promise.race([
             page.evaluate(
@@ -525,8 +529,8 @@ export async function launchBespritedPlaywrightHost(
                       revision?: number;
                     }>;
                   }
-                ).__runBespritedOperation(act),
-              validated
+                ).__runBespritedOperation(typeof act === "string" ? JSON.parse(act) : act),
+              payload
             ),
             new Promise<never>((_, reject) => {
               nodeTimer = setTimeout(() => {

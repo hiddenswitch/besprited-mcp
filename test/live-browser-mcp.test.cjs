@@ -358,6 +358,20 @@ test("Large checkpoints keep the disk barrier and recover from a rejected write"
       const saved = readAsepriteFlattenedPng(output, tmp, "reopened-" + attempt);
       assert.deepEqual(saved.data, png.data);
     }
+    // Match the Menu's two large batches in a single guarded host RPC.
+    const batches = [0, 1].map(batch => ({
+      layer: 0,
+      pixels: Array.from({ length: 9295 }, (_, i) => {
+        const offset = batch * 9295 + i;
+        const rgba = [batch, i & 255, 201, 255];
+        png.data.set(rgba, offset * 4);
+        return { x: offset % png.width, y: Math.floor(offset / png.width), rgba };
+      }),
+    }));
+    const paint = { action: "paint", expectedRevision: 1, batches };
+    assert.equal((await host.executeOperation(paint)).revision, 2);
+    await assert.rejects(host.executeOperation(paint), /Stale revision/);
+    assert.deepEqual(readAsepriteFlattenedPng(output, tmp, "large-paint").data, png.data);
     assert.deepEqual(fs.readFileSync(source), original);
   } finally {
     await host?.close();

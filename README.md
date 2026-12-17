@@ -112,6 +112,8 @@ Configure `.mcp.json` to attach to `./bridge.sock`:
 
 ## Shared documents pilot
 
+Shared browser editors receive document traffic in a dedicated worker so large paint messages leave more time for panning. Hosts that block blob workers fall back to a direct WebSocket. Both paths verify the same checkpoint and revision chain. The worker closes its connection if 128 messages remain undelivered when another arrives. The editor then resumes from its last verified revision. Browserless MCP still connects directly.
+
 Use a matching Besprited source build and follow its server/README.md for private setup. In Node with global WebSocket support, set BESPRITED_DOCUMENT_URL to ws://127.0.0.1:18792/documents or a trusted WSS URL, BESPRITED_DOCUMENT_ID to kitchen or components, and BESPRITED_DOCUMENT_TOKEN to a dedicated agent secret. Run `node dist/cli.js mcp`. This mode takes precedence over the Playwright and socket backends. Each process is scoped to one document. Give the agent read, edit and export rights for automatic save after paint or undo. Capture returns the document composite. The committed, saved and rendered revisions can differ when another peer edits concurrently.
 
 Browser hosts call `connectDocumentIframe` with the same operation interface in both modes.

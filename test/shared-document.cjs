@@ -150,26 +150,39 @@ async function test() {
           }
           return;
         }
-        const Original = window.WebSocket;
-        window.WebSocket = class extends Original {
-          constructor(...args) {
-            super(...args);
-            window.lastSocket = this;
+        // Delay the real socket worker's boundary in both directions.
+        // Leave the renderer and other workers alone.
+        const Original = window.Worker;
+        window.Worker = class extends Original {
+          constructor(url, options) {
+            super(url, options);
+            if (options?.name === "besprited-document") window.lastSocket = this;
           }
-          send(message) {
+          close() {
+            this.dispatchEvent(new MessageEvent("message", { data: { type: "close", code: 1006 } }));
+          }
+          postMessage(message, ...rest) {
+            if (this !== window.lastSocket || typeof message !== "string")
+              return super.postMessage(message, ...rest);
             if (!window.droppedJoin) {
               window.droppedJoin = true;
               this.close();
               return;
             }
-            if (!window.halfRTT) return super.send(message);
-            setTimeout(() => super.send(message), halfRTT);
+            if (window.holdResume && JSON.parse(message).version) {
+              window.holdResume = false;
+              window.resumePeer = () => super.postMessage(message);
+              return;
+            }
+            if (!window.halfRTT) return super.postMessage(message);
+            setTimeout(() => super.postMessage(message), halfRTT);
           }
           set onmessage(callback) {
             super.onmessage = (event) => {
-              if (!window.halfRTT) return callback(event);
+              if (this !== window.lastSocket || !window.halfRTT) return callback(event);
               setTimeout(() => {
-                if (typeof event.data === "string" && JSON.parse(event.data).type === "reply")
+                const wire = event.data.data;
+                if (typeof wire === "string" && JSON.parse(wire).type === "reply")
                   window.lastAck = performance.timeOrigin + performance.now();
                 callback(event);
               }, halfRTT);
@@ -196,6 +209,27 @@ async function test() {
           throw Error("Unexpected startup viewport after focus loss");
       }, endpoint);
     }
+    const restricted = await browser.newPage();
+    await restricted.goto(origin);
+    await restricted.evaluate(async (endpoint) => {
+      const policy = document.createElement("meta");
+      policy.httpEquiv = "Content-Security-Policy";
+      policy.content = "worker-src 'none'";
+      document.head.appendChild(policy);
+      let connections = 0;
+      window.WebSocket = class extends WebSocket {
+        constructor(...args) { super(...args); ++connections; }
+      };
+      const rpc = exports.openDocumentTransport(endpoint, () => {}, () => {});
+      try {
+        const joined = await rpc.ready;
+        if (connections !== 1 || joined.bytes.byteLength < 128)
+          throw Error("Expected a verified checkpoint via the main thread");
+      } finally {
+        rpc.close();
+      }
+    }, endpoints[0]);
+    await restricted.close();
     const local = await browser.newPage();
     await local.goto(origin);
     const bytes = fs.readFileSync(file).toString("base64");
@@ -710,11 +744,11 @@ async function test() {
         const [context] = isolated.contexts();
         const page = await context.newPage();
         await page.addInitScript(() => {
-          const Original = window.WebSocket;
-          window.WebSocket = class extends Original {
-            constructor(...args) {
-              super(...args);
-              window.lastSocket = this;
+          const Original = window.Worker;
+          window.Worker = class extends Original {
+            constructor(url, options) {
+              super(url, options);
+              if (options?.name === "besprited-document") window.lastSocket = this;
             }
           };
         });
@@ -788,16 +822,7 @@ async function test() {
     if (process.env.SHARED_LONG_RESUME) {
       // Hold one peer offline for more changes than the live message limit.
       await pages[1].evaluate(() => {
-        const Original = window.WebSocket;
-        window.WebSocket = class extends Original {
-          send(message) {
-            if (JSON.parse(message).version) {
-              window.resumePeer = () => super.send(message);
-              return;
-            }
-            super.send(message);
-          }
-        };
+        window.holdResume = true;
         lastSocket.close();
         window.renewalSave = session.submit({ action: "save" });
       });

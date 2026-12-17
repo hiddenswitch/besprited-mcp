@@ -778,6 +778,95 @@ interface DocumentReply {
   duplicate?: boolean;
 }
 
+// Keep WebSocket delivery off the same browser thread that presents the
+// editor. Authentication, digest verification and replay stay in one place.
+// This function is serialized as a standalone worker. No captured values.
+function documentSocketLoop() {
+  const scope = self as unknown as {
+    postMessage(data: unknown, transfer?: Transferable[]): void;
+    onmessage: (event: MessageEvent) => void;
+  };
+  let ws: WebSocket;
+  let outstanding = 0;
+  scope.onmessage = ({ data }) => {
+    if (data === null) {
+      --outstanding;
+    } else if (typeof data === "string") {
+      if (ws.readyState === WebSocket.OPEN) ws.send(data);
+    } else {
+      ws = new WebSocket(data.url, "besprited.v1");
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => scope.postMessage({ type: "open" });
+      ws.onclose = ({ code }) => scope.postMessage({ type: "close", code });
+      ws.onmessage = ({ data }) => {
+        // A suspended tab cannot drain its port. Bound this queue as well
+        // as the verified inbox and let the usual digest resume catch up.
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (outstanding >= 128) {
+          ws.close();
+          return;
+        }
+        ++outstanding;
+        scope.postMessage({ type: "message", data }, data instanceof ArrayBuffer ? [data] : []);
+      };
+    }
+  };
+}
+
+interface WorkerSocket {
+  readyState: number;
+  send(wire: string): void;
+  close(): void;
+  onopen?: () => void;
+  onmessage?: (event: Pick<MessageEvent, "data">) => void;
+  onclose?: (event: Pick<CloseEvent, "code">) => void;
+}
+
+function workerSocket(url: URL, unavailable: () => void): WorkerSocket {
+  const script = new Blob(["(", documentSocketLoop.toString(), ")();"], { type: "text/javascript" });
+  const src = URL.createObjectURL(script);
+  let worker: Worker;
+  try {
+    worker = new Worker(src, { name: "besprited-document" });
+  } catch (error) {
+    URL.revokeObjectURL(src);
+    throw error;
+  }
+  function finish(code: number) {
+    if (socket.readyState === WebSocket.CLOSED) return;
+    socket.readyState = WebSocket.CLOSED;
+    worker.terminate();
+    URL.revokeObjectURL(src);
+    socket.onclose?.({ code });
+  }
+  const socket: WorkerSocket = {
+    readyState: WebSocket.CONNECTING,
+    send: (wire) => worker.postMessage(wire),
+    close: () => finish(1005),
+  };
+  worker.onerror = (event) => {
+    event.preventDefault();
+    if (socket.readyState === WebSocket.CONNECTING) unavailable();
+    finish(1006);
+  };
+  worker.onmessageerror = () => finish(1006);
+  worker.onmessage = ({ data }) => {
+    if (socket.readyState === WebSocket.CLOSED) return;
+    if (data.type === "open") {
+      URL.revokeObjectURL(src);
+      socket.readyState = WebSocket.OPEN;
+      socket.onopen?.();
+    } else if (data.type === "close") {
+      finish(data.code);
+    } else {
+      worker.postMessage(null);
+      socket.onmessage?.(data);
+    }
+  };
+  worker.postMessage({ url: url.href });
+  return socket;
+}
+
 export function openDocumentTransport(
   endpoint: DocumentEndpoint,
   onChange: (change: DocumentCommit) => void | Promise<void>,
@@ -805,7 +894,21 @@ export function openDocumentTransport(
   function wake() {
     if (retry !== undefined && !globalThis.document?.hidden) connect();
   }
-  let socket: WebSocket;
+  let socket: WebSocket | WorkerSocket;
+  let useWorker = !headless && typeof Worker !== "undefined";
+  function newSocket() {
+    if (useWorker) {
+      try {
+        return workerSocket(url, () => { useWorker = false; });
+      } catch {
+        // A restrictive worker-src policy can reject the constructor.
+        useWorker = false;
+      }
+    }
+    const native = new WebSocket(url, "besprited.v1");
+    native.binaryType = "arraybuffer";
+    return native;
+  }
   const pending = new Map<
     string,
     { wire: string; resolve: (reply: DocumentReply) => void; reject: (err: Error) => void }
@@ -849,8 +952,7 @@ export function openDocumentTransport(
   function connect() {
     cancelRetry();
     if (closed) return;
-    const ws = (socket = new WebSocket(url, "besprited.v1"));
-    ws.binaryType = "arraybuffer";
+    const ws = (socket = newSocket());
     const timer = setTimeout(() => ws.close(), 15000);
     ws.onopen = () =>
       ws.send(
@@ -863,7 +965,7 @@ export function openDocumentTransport(
           resume: generation ? { generation, revision: cursor, chain } : undefined,
         }),
       );
-    ws.onmessage = (event) => {
+    ws.onmessage = (event: Pick<MessageEvent, "data">) => {
       if (closed || ws.readyState !== WebSocket.OPEN) return;
       if (++queued > 128) {
         ws.close();
@@ -925,7 +1027,7 @@ export function openDocumentTransport(
         })
         .catch((e) => close(e as Error));
     };
-    ws.onclose = (event) => {
+    ws.onclose = (event: Pick<CloseEvent, "code">) => {
       clearTimeout(timer);
       incoming = incoming.then(() => {
         queued = 0;

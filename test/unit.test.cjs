@@ -466,6 +466,39 @@ test("inspection helpers perform 8x nearest-neighbor scaling, zoom bounding/tili
   assert.deepEqual(fillAudit.enclosedHoles[0].samplePoint, { x: 3, y: 3 });
 });
 
+test("Document worker transfers checkpoints and disconnects a stalled consumer", () => {
+  const messages = [];
+  const self = { postMessage(data, transfer) { messages.push({ data, transfer }); } };
+  let socket;
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor(url, protocol) {
+      assert.equal(url, "ws://localhost/");
+      assert.equal(protocol, "besprited.v1");
+      socket = this;
+    }
+    close() { this.readyState = 3; this.onclose({ code: 1005 }); }
+  }
+  const source = fs.readFileSync(require.resolve("../dist/browser"), "utf8");
+  require("node:vm").runInNewContext(source + "\ndocumentSocketLoop()", {
+    exports: {}, self, WebSocket: Socket, ArrayBuffer,
+  });
+  self.onmessage({ data: { url: "ws://localhost/" } });
+  socket.onopen();
+  const bytes = new ArrayBuffer(1024);
+  socket.onmessage({ data: bytes });
+  assert.equal(messages[1].transfer[0], bytes);
+  for (let i = 1; i < 128; i++) socket.onmessage({ data: String(i) });
+  self.onmessage({ data: null });
+  socket.onmessage({ data: "accepted" });
+  assert.equal(messages.at(-1).data.data, "accepted");
+  socket.onmessage({ data: "overflow" });
+  socket.onmessage({ data: "late" });
+  assert.equal(messages.length, 131);
+  assert.equal(messages.at(-1).data.type, "close");
+});
+
 test("Established documents survive long outages, expire stale requests and stop on denial", async (t) => {
   const vm = require("node:vm");
   const sockets = [], timers = new Map(), states = [], failures = [];

@@ -590,3 +590,64 @@ test("network paint distinguishes packed RGBA from explicit indices and guards u
   layers.push({ index: 3, name: "Card", path: "Other/Card" });
   await assert.rejects(apply(action), /ambiguous/);
 });
+
+test("ink audit separates adjacent colors, reports gaps, leaks, holes and orphan ends in sprite coordinates", () => {
+  const { auditInk } = require("../dist/ink-audit");
+  const rect = { x: 730, y: 270, width: 15, height: 15 };
+  const raw = Buffer.alloc(15 * 15 * 4);
+  const black = [0,0,0,255], white = [255,255,255,255];
+  const put = (x,y,c=black) => raw.set(c, 4*(x + y*15));
+  for (const x of [4,5]) for (const y of [6,7]) put(x,y);
+  put(3,6,white); put(3,7,white);
+  put(1,1); put(2,2); put(4,4);
+  for (let i=8; i<=12; i++) {
+    put(8,i); put(12,i); put(i,8); put(i,12);
+  }
+  const before = Buffer.from(raw);
+  const opts = {
+    inks:[black,white],
+    interiors:[{rgba:black,at:[740,280]}],
+    diagonals:[{rgba:black,from:[731,271],to:[734,274]}],
+  };
+  const {report,overlay} = auditInk(raw,rect,opts);
+  assert.deepEqual(raw,before);
+  assert.notDeepEqual(Array.from(overlay), Array.from(raw));
+  assert.deepEqual(report[0].samples.blocks2x2,[[734,276]]);
+  assert.equal(report[1].counts.blocks2x2,0);
+  assert.equal(report[1].counts.ends,2);
+  assert.equal(report[0].counts.holes,1);
+  assert.equal(report[0].counts.leaks,0);
+  assert.deepEqual(report[0].samples.irregular,[[733,273]]);
+  assert.deepEqual(report[0].diagonals[0].strides,[{at:[733,273],expected:1,actual:0}]);
+  put(10,8,[0,0,0,0]);
+  const open = auditInk(raw,rect,opts).report[0];
+  assert.equal(open.counts.holes,0);
+  assert.deepEqual(open.samples.leaks,[[740,280]]);
+  assert.equal(open.interiors[0].reachesEdge,true);
+  assert.equal(open.interiors[0].steps,7);
+  assert.deepEqual(Array.from(auditInk(raw,rect,opts).overlay.slice(4*(8*15+10),4*(8*15+11))),[255,0,100,255]);
+});
+
+test("checkpoint comparison tolerates only compression changes, including invisible indexed cels", () => {
+  const {sameCheckpoint} = require("../dist/checkpoint-content");
+  const {deflateSync} = require("node:zlib");
+  function fixture(value,level) {
+    const z=deflateSync(Buffer.alloc(512,value),{level});
+    const b=Buffer.alloc(144+26+z.length);
+    b.writeUInt32LE(b.length);
+    b.writeUInt16LE(1,6);
+    b.writeUInt32LE(b.length-128,128);
+    b.writeUInt32LE(b.length-144,144);
+    b.writeUInt16LE(0x2005,148);
+    b.writeUInt16LE(2,157);
+    z.copy(b,170);
+    return b;
+  }
+  const a=fixture(9,1), b=fixture(9,9);
+  assert.notDeepEqual(a,b);
+  assert.ok(sameCheckpoint(a,b));
+  assert.ok(!sameCheckpoint(a,fixture(3,9)));
+  b[152]=1;
+  assert.ok(!sameCheckpoint(a,b));
+  assert.ok(!sameCheckpoint(a,b.subarray(0,149)));
+});

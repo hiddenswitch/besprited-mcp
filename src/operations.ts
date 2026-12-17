@@ -70,6 +70,7 @@ export const editorActions = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("paint"),
+    expectedMount: z.string().optional(),
     frame: index.optional(),
     layer: index.optional(),
     layerPath: layerPathSchema.optional(),
@@ -145,6 +146,7 @@ export function parseEditorAction(raw: unknown): EditorAction {
   if (raw && typeof raw === "object" && (raw as { action?: unknown }).action === "paint") {
     const obj = raw as {
       action: "paint";
+      expectedMount?: unknown;
       frame?: unknown;
       layer?: unknown;
       layerPath?: unknown;
@@ -174,6 +176,7 @@ export function parseEditorAction(raw: unknown): EditorAction {
       return editorActions.parse({
         action: "paint",
         ...(obj.frame !== undefined ? { frame: obj.frame } : {}),
+        ...(obj.expectedMount !== undefined ? { expectedMount: obj.expectedMount } : {}),
         ...(obj.expectedRevision !== undefined ? { expectedRevision: obj.expectedRevision } : {}),
         batches,
       });
@@ -184,6 +187,7 @@ export function parseEditorAction(raw: unknown): EditorAction {
       ...(obj.frame !== undefined ? { frame: obj.frame } : {}),
       ...(obj.layer !== undefined ? { layer: obj.layer } : {}),
       ...(obj.layerPath !== undefined ? { layerPath: obj.layerPath } : {}),
+      ...(obj.expectedMount !== undefined ? { expectedMount: obj.expectedMount } : {}),
       ...(obj.expectedRevision !== undefined ? { expectedRevision: obj.expectedRevision } : {}),
       pixels,
     });

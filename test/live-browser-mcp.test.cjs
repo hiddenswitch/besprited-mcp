@@ -172,7 +172,7 @@ test(
 
       // 6. Explicit native Save
       const explicitSave = await callTool("besprited_save", {});
-      assert.equal(explicitSave.structured.revision, 5);
+      assert.equal(explicitSave.structured.revision, 4);
       const savedFinal = readAsepriteFlattenedPng(outAse, tmp, "save-explicit");
       assert.equal(countColor(savedFinal, gold), 16);
       assert.equal(countColor(savedFinal, cyan), 48);
@@ -343,11 +343,12 @@ test("Large checkpoints keep the disk barrier and recover from a rejected write"
     fs.rmdirSync(output);
     assert.ok(!fs.readdirSync(tmp).some(file => file.startsWith("saved.aseprite.tmp.")));
     assert.ok((await Promise.all(uploads)).includes("besprited-checkpoint"));
-    for (const revision of [1, 2]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revision = 1; // A redundant save still writes the file.
       const result = await host.executeOperation({ action: "save" });
       assert.equal(result.revision, revision);
       assert.equal(host.getStatus().revision, revision);
-      const saved = readAsepriteFlattenedPng(output, tmp, "reopened-" + revision);
+      const saved = readAsepriteFlattenedPng(output, tmp, "reopened-" + attempt);
       assert.deepEqual(saved.data, png.data);
     }
     assert.deepEqual(fs.readFileSync(source), original);
@@ -407,7 +408,28 @@ test("indexed browser preview, duplicate slots, partial alpha, guards and undo",
       assert.deepEqual(await slots(), original);
     }
     const paint = { batches: [{ ...edit, paletteIndex: 42 }], expectedRevision: 0 };
-    assert.equal((await call("paint", paint)).revision, 1);
+    const tree = await call("list_layers");
+    const review = await call("preview_patch", {
+      ...paint, padding: 1, crops: [{name:"phone",x:0,y:0,width:4,height:2}], audit: {layers:[0]},
+    });
+    assert.equal(review.baseRevision,0);
+    assert.deepEqual(review.sheets.map(s=>[s.name,s.zoom]), [["dirty",8],["whole",1],["phone",1],["audit",8]]);
+    assert.deepEqual(review.sourceRect,{x:0,y:0,width:5,height:2});
+    assert.deepEqual(await call("list_layers"),tree);
+    assert.deepEqual(await slots(),original);
+    assert.equal(fs.existsSync(output),false);
+    const id = {previewId:review.previewId};
+    await call("paint", {...id,...paint}, true);
+    await call("paint", {...id,expectedRevision:1}, true);
+    const applied = await call("paint", id);
+    assert.equal(applied.revision,1);
+    assert.equal(applied.verified,true);
+    assert.equal(applied.captureSha256,review.afterSha256);
+    await call("paint",id,true);
+    const clear = {layer:0,paletteIndex:42,pixels:[[1,0]]};
+    const pending = await call("preview_patch",clear);
+    assert.equal((await call("save")).revision,1);
+    assert.equal((await call("save")).revision,1);
     await call("paint", paint, true);
     await call("preview_patch", preview, true);
     assert.deepEqual(await slots(), [42,9,7,3]);
@@ -420,7 +442,12 @@ test("indexed browser preview, duplicate slots, partial alpha, guards and undo",
     `);
     assert.match(execFileSync(ASEPRITE_BIN, ["-b", output, "--script", script], { timeout: 10000 }).toString(), /verified/);
     await call("undo", {});
+    await call("paint",{previewId:pending.previewId},true);
     assert.deepEqual(await slots(), original);
+    const stale = await call("preview_patch", clear);
+    await host.openFile(input,output);
+    await call("paint",{previewId:stale.previewId},true);
+    assert.deepEqual(await slots(),original);
   } finally {
     await host.close();
     fs.rmSync(dir, { recursive: true, force: true });

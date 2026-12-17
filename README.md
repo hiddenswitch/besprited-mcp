@@ -137,7 +137,7 @@ For actual tab suspension, set SHARED_FREEZE_SECONDS=930 on a headed test displa
 
 Run `npm run build` and use a matching Besprited web bundle via `BESPRITED_DIR`. Update both the watch daemon and the stdio client. For shared sessions use the matching worker, Python service and browser bridge. Version .7 cannot apply indexed paint.
 
-Read `indexed`, `transparentIndex`, the target layer and the revision from `besprited_list_layers`. Preview with `besprited_preview_patch` and then pass its revision as `expectedRevision` to `besprited_paint`. This example assumes an indexed document at revision 12 with transparent slot 42 and a translucent color in the active frame palette.
+Read `indexed`, `transparentIndex`, the target layer and the revision from `besprited_list_layers`. Send the same paint payload to `besprited_preview_patch`, then send just its `previewId` to `besprited_paint`. This example assumes an indexed document at revision 12 with transparent slot 42 and a translucent color in the active frame palette.
 
 ```json
 {
@@ -150,6 +150,40 @@ Read `indexed`, `transparentIndex`, the target layer and the revision from `besp
 }
 ```
 
-For preview replace `batches` with `edits`. Each entry of `variants[].edits` accepts the same colors. Preview leaves the revision and undo history unchanged. A paint commits all batches in one undo step.
+Legacy `edits` and `variants[].edits` compare alternatives without issuing an ID. Preview leaves the revision and undo history unchanged. A paint commits all batches in one undo step.
 
 Set one of `paletteIndex` or `rgba` at each level. A pixel overrides its batch, which overrides the tool default. An explicit slot must exist in the frame palette and be in 0–255. This preserves duplicate slots. On ordinary layers alpha zero clears to the document’s transparent slot. Other colors require an exact RGBA match, including partial alpha. The first matching non-mask slot wins. Background layers treat the mask slot as an ordinary color. No nearest-color conversion or palette insertion occurs. RGB documents accept only RGBA. Invalid colors reject the entire paint. Prefer full paths for nested layers. Unique leaf names also work.
+
+### Reviewing a patch before paint
+
+Send the usual paint arguments, including either `pixels` or `batches`, to `besprited_preview_patch`. This example assumes the named layers exist and the indexed palette contains opaque black, with transparency at slot 42.
+
+```json
+{
+  "batches": [
+    {"layerPath":"Arcade - rear edges","paletteIndex":42,"pixels":[[735,277],[736,277]]},
+    {"layerPath":"Arcade - returns","rgba":[0,0,0,255],"pixels":[[734,276],[735,276]]}
+  ],
+  "x":716,"y":269,"width":36,"height":16,"zoom":8,
+  "whole":true,
+  "crops":[{"name":"phone","x":650,"y":100,"width":350,"height":440,"zoom":1}],
+  "audit":{
+    "layers":["Arcade - rear edges","Arcade - returns"],
+    "inks":[[0,0,0,255]],
+    "diagonals":[{"from":[720,271],"to":[734,276],"rgba":[0,0,0,255]}],
+    "interiors":[{"at":[729,279],"rgba":[0,0,0,255]}]
+  }
+}
+```
+
+The response lists inline nearest-neighbor BEFORE, AFTER and DIFF sheets in `sheets` order. The default first sheet covers the input pixels plus 12 source pixels of `padding` at 8×. An explicit rectangle must cover every edit. The whole frame at 1× follows unless `whole:false`. Named crops default to 1×. Large sheets tile at the requested scale. Limits are 65,536 edit samples, 4,194,304 source pixels, eight named crops, 16 sheets and 24 million scaled panel pixels. Use `whole:false` without named crops for a local review of larger artwork.
+
+For an audit, supply `audit:{}` or select layers and inks. The overlay uses the combined post-patch appearance of those layers in the first crop. Omitted layers default to the paint targets. Omitted inks include every nontransparent RGBA color, up to eight. Occlusion, opacity and blending apply. Identical visible colors across layers count together. The audit crop can contain up to 524,288 source pixels. Findings are candidates for review.
+
+- Red marks the top left of each solid 2×2. Magenta and orange mark isolated pixels and ends with one eight-connected neighbor. Crop-edge endpoints are omitted.
+- Cyan marks one pixel per enclosed four-connected region outside the tested ink. Supply known interior seeds to test for leaks. Pink traces a shortest route from a leaking seed to the crop boundary. Leave enough padding to include the intended boundary.
+- Green marks missing positions along specified diagonals. The check rounds the ideal minor coordinate at each major-axis step and reports the expected length of each affected run and the number of matching pixels in that run. It cannot infer artistic intent. Coordinates are zero-based sprite pixels. Each sample list is capped at 64.
+
+Use `besprited_paint` with `{"previewId":"<returned SHA-256>"}` in the same MCP process. An optional `expectedRevision` must equal `baseRevision`. The server keeps the last eight reviews in memory, pins frame and layer indices, checks the live and predicted composites again, and submits the stored batches as one guarded edit. Reopening a watch document invalidates earlier IDs. A changed revision requires another preview. After paint, `verified` compares the SHA-256 of a fresh 1× RGBA capture of `verifiedRect` against `afterSha256`. This checks composite appearance. Overlapping or identical-color palette entries can hide underlying changes. If verification fails, inspect `verificationError` and the saved revision before retrying. The edit may already have committed.
+
+The watch host assigns a revision on the first successful checkpoint per mount. Later identical saves still write the file and keep the revision. Comparison includes hidden pixels, palette indices, metadata and layer structure, ignoring zlib encoding differences in ordinary compressed cels. Unsupported formats and comparisons exceeding 64 MiB of inflation conservatively advance the revision. Capture and preview do not save. Watch revisions track checkpoints, so avoid overlapping manual input with reviewed paint. Shared mode uses the authoritative document revision.

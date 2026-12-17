@@ -1,3 +1,4 @@
+import { PatchReviews, reviewOptions } from "./preview";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -154,6 +155,30 @@ const PIXEL_ITEMS_SCHEMA = {
       maxItems: 2,
     },
   ],
+};
+
+const PAINT_BATCHES = {
+  type: "array",
+  minItems: 1,
+  maxItems: 64,
+  description:
+    "Atomic layer edits with optional rgba or paletteIndex defaults.",
+  items: {
+    type: "object",
+    required: ["pixels"],
+    properties: {
+      layer: { type: "integer", minimum: 0, maximum: 65535 },
+      layerPath: { type: "string" },
+      paletteIndex: PALETTE_INDEX,
+      rgba: {
+        type: "array",
+        items: { type: "integer", minimum: 0, maximum: 255 },
+        minItems: 4,
+        maxItems: 4,
+      },
+      pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
+    },
+  },
 };
 
 const TOOL_DESCRIPTORS = [
@@ -482,10 +507,15 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_preview_patch",
     description:
-      "Preview one or more single- or multi-layer pixel patch alternatives purely in memory without touching the document, undo history, or disk. Returns a labeled 8x nearest-neighbor CURRENT | VARIANT | DIFF comparison sheet PNG.",
+      "Pass paint batches or pixels for a revision-bound previewId, nearest 8x dirty and 1x whole BEFORE/AFTER/DIFF sheets, optional named crops and selected-layer ink audit. Apply with besprited_paint({previewId}). Legacy edits or variants compare in memory.",
     inputSchema: {
       type: "object",
       properties: {
+        ...reviewOptions.toJSONSchema({ target: "draft-7" }).properties,
+        batches: PAINT_BATCHES,
+        layer: { type: "integer", minimum: 0, maximum: 65535 },
+        layerPath: { type: "string" },
+        pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
         expectedRevision: { type: "integer", minimum: 0 },
         paletteIndex: PALETTE_INDEX,
         rgba: { type: "array", items: { type: "integer", minimum: 0, maximum: 255 }, minItems: 4, maxItems: 4 },
@@ -565,7 +595,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_paint",
     description:
-      "Paint source pixels on the open .ase/.aseprite document in a single transactional undo step, persist the layered file, and return the live SDL viewport PNG. Use pixels for one layer or batches for multiple layers. Supply exact rgba or paletteIndex at tool, batch or pixel level. Set expectedRevision to guard against stale edits.",
+      "Paint source pixels on the open .ase/.aseprite document in a single transactional undo step, persist the layered file, and return the live SDL viewport PNG. Use previewId alone to apply a reviewed patch, pixels for one layer or batches for multiple layers. Supply exact rgba or paletteIndex at tool, batch or pixel level. Set expectedRevision to guard against stale edits.",
     inputSchema: {
       type: "object",
       properties: {
@@ -606,29 +636,8 @@ const TOOL_DESCRIPTORS = [
           description: "Array of {x, y, rgba:[r,g,b,a]} or {x,y,paletteIndex} pixel objects or [x, y] coordinate pairs.",
           items: PIXEL_ITEMS_SCHEMA,
         },
-        batches: {
-          type: "array",
-          minItems: 1,
-          maxItems: 64,
-          description:
-            "Atomic layer edits with optional rgba or paletteIndex defaults.",
-          items: {
-            type: "object",
-            required: ["pixels"],
-            properties: {
-              layer: { type: "integer", minimum: 0, maximum: 65535 },
-              layerPath: { type: "string" },
-              paletteIndex: PALETTE_INDEX,
-              rgba: {
-                type: "array",
-                items: { type: "integer", minimum: 0, maximum: 255 },
-                minItems: 4,
-                maxItems: 4,
-              },
-              pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
-            },
-          },
-        },
+        batches: PAINT_BATCHES,
+        previewId: { type: "string", description: "Apply only the exact patch reviewed in this session. Omit paint fields." },
       },
       additionalProperties: false,
     },
@@ -791,12 +800,14 @@ const TOOL_DESCRIPTORS = [
 
 export class BespritedMcpServer {
   private readonly backend: BespritedMcpBackend;
+  private readonly reviews: PatchReviews;
   private readonly name: string;
   private readonly version: string;
   private readonly captureMirrorPath?: string;
 
   constructor(options: BespritedMcpServerOptions) {
     this.backend = options.backend;
+    this.reviews = new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
     this.version = options.version ?? "0.1.0";
     this.captureMirrorPath = options.captureMirrorPath;
@@ -1789,7 +1800,11 @@ export class BespritedMcpServer {
       if (toolName === "besprited_validate_groups") return await this.handleValidateGroups(args);
       if (toolName === "besprited_snapshot") return await this.handleSnapshot(args);
       if (toolName === "besprited_compare") return await this.handleCompare(args);
-      if (toolName === "besprited_preview_patch") return await this.handlePreviewPatch(args);
+      if (toolName === "besprited_preview_patch") {
+        if (["pixels", "batches", "whole", "audit", "crops"].some(k => args[k] !== undefined))
+          return await this.reviews.preview(args);
+        return await this.handlePreviewPatch(args);
+      }
 
       const actionMap: Record<string, EditorAction["action"]> = {
         besprited_capture: "capture",
@@ -1806,8 +1821,10 @@ export class BespritedMcpServer {
         throw new Error(`Unknown tool: ${toolName}`);
       }
 
-      const parsedAction = parseEditorAction({ ...args, action: mappedAction });
-      const result = await this.backend.executeOperation(parsedAction);
+      const review = mappedAction === "paint" && args.previewId !== undefined
+        ? await this.reviews.apply(args) : undefined;
+      const parsedAction = review?.action ?? parseEditorAction({ ...args, action: mappedAction });
+      const result = review?.result ?? await this.backend.executeOperation(parsedAction);
       if (this.captureMirrorPath && result.png) {
         atomicMirrorWrite(this.captureMirrorPath, result.png);
       }
@@ -1823,6 +1840,7 @@ export class BespritedMcpServer {
 
       const structured = {
         action: parsedAction.action,
+        ...review?.verification,
         ...(result.data ? result.data : {}),
         ...(result.revision !== undefined ? { revision: result.revision } : {}),
         ...(result.saveKind ? { saveKind: result.saveKind } : {}),
@@ -1875,7 +1893,7 @@ export class BespritedMcpServer {
           },
           {
             type: "text",
-            text: summaryByAction[
+            text: (review ? JSON.stringify(review.verification) + "\n" : "") + summaryByAction[
               parsedAction.action as Exclude<
                 EditorAction["action"],
                 "list-layers" | "inspect-document"

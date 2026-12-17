@@ -1,3 +1,4 @@
+import { sameCheckpoint } from "./checkpoint-content";
 import fs from "node:fs";
 import { createCheckpointUploader } from "./checkpoint";
 import { randomBytes } from "node:crypto";
@@ -24,6 +25,7 @@ export interface BespritedHostStatus {
   outputPath: string;
   copyOutputPath: string;
   lastSavedPath?: string;
+  mountId?: string;
   revision: number;
   lastSaveKind?: BespritedSaveKind;
   conversionRequired: boolean;
@@ -144,6 +146,8 @@ export async function launchBespritedPlaywrightHost(
   let lastSavedPath: string | undefined;
   let conversionRequired = false;
   let mountKey = "";
+  let mountId = "";
+  let previousCheckpoint: Buffer | undefined;
 
   const hostHtml = `<!doctype html>
 <html lang="en">
@@ -295,7 +299,8 @@ export async function launchBespritedPlaywrightHost(
         const dest = kind === "save-copy" ? currentCopyOutputPath : currentOutputPath;
         try {
           atomicWriteFileSync(dest, bytes);
-          revision += 1;
+          if (!previousCheckpoint || !sameCheckpoint(previousCheckpoint, bytes)) revision += 1;
+          previousCheckpoint = bytes;
           lastSaveKind = kind;
           lastSavedPath = dest;
           res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ revision }));
@@ -414,6 +419,8 @@ export async function launchBespritedPlaywrightHost(
       if (bytes.byteLength < 128 || bytes.readUInt16LE(4) !== 0xa5e0) {
         throw new Error(`Expected a valid .ase/.aseprite file at ${resolvedInput}`);
       }
+      previousCheckpoint = undefined;
+      mountId = randomBytes(16).toString("hex");
       mountKey = randomBytes(32).toString("hex");
       currentFilePath = resolvedInput;
       currentOutputPath = path.resolve(outputPath ?? resolvedInput);
@@ -476,6 +483,7 @@ export async function launchBespritedPlaywrightHost(
     };
 
     const getStatus = (): BespritedHostStatus => ({
+      mountId,
       filePath: currentFilePath,
       outputPath: currentOutputPath,
       copyOutputPath: currentCopyOutputPath,
@@ -585,6 +593,8 @@ export async function launchBespritedPlaywrightHost(
     ) => {
       const validated = parseEditorAction(action);
       const task = opQueue.then(async () => {
+        if (validated.action === "paint" && validated.expectedMount !== undefined && validated.expectedMount !== mountId)
+          throw new Error("Stale preview for a different document mount.");
         if (
           (validated.action === "paint" || validated.action === "structure") &&
           validated.expectedRevision !== undefined &&
@@ -608,6 +618,12 @@ export async function launchBespritedPlaywrightHost(
       });
       opQueue = task.catch(() => undefined);
       return task;
+    };
+
+    const queuedOpen: typeof mountDocument = (...paths) => {
+      const opening = opQueue.then(() => mountDocument(...paths));
+      opQueue = opening.catch(() => undefined);
+      return opening;
     };
 
     const executeOperation = (action: EditorAction) => executeOperationWithSource(action, "host");
@@ -657,7 +673,7 @@ export async function launchBespritedPlaywrightHost(
                 }
                 const mountRpc = watchdog.beginRpc("open", "mount");
                 try {
-                  const status = await mountDocument(
+                  const status = await queuedOpen(
                     req.filePath,
                     typeof req.outputPath === "string" ? req.outputPath : undefined,
                     typeof req.copyOutputPath === "string" ? req.copyOutputPath : undefined
@@ -700,7 +716,7 @@ export async function launchBespritedPlaywrightHost(
     let isClosed = false;
     return {
       executeOperation,
-      openFile: mountDocument,
+      openFile: queuedOpen,
       getStatus,
       getHealth: (probeTimeoutMs?: number) => watchdog.checkHealth(probeTimeoutMs),
       captureWatchdogReport: (reason = "manual") => watchdog.captureStallReport(reason),

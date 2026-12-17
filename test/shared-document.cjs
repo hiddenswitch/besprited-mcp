@@ -770,6 +770,21 @@ async function test() {
     });
     const discard = workshop.getByRole("button", { name: "Discard draft" });
     await discard.waitFor({ timeout: 5000 });
+    // Fill a phone-sized panel with the same row layout before reloading.
+    await workshop.setViewportSize({ width: 375, height: 549 });
+    await workshop.evaluate(() => {
+      const panel = document.querySelector("aside");
+      const row = panel.querySelector("a").parentElement;
+      for (let i = 1; i < 12; i++) panel.append(row.cloneNode(true));
+      panel.scrollTop = panel.scrollHeight;
+      const last = panel.lastElementChild.querySelector("button").getBoundingClientRect();
+      const bounds = panel.getBoundingClientRect();
+      if (panel.scrollTop <= 0 || bounds.height > innerHeight / 4 + 1 ||
+          last.top < bounds.top - 1 || last.bottom > bounds.bottom + 1 ||
+          document.querySelector("iframe:not([hidden])").offsetHeight < 150)
+        throw Error("Draft list blocked the editor or last discard button");
+    });
+    await workshop.setViewportSize({ width: 1024, height: 720 });
     // A damaged neighboring ciphertext must not hide the good draft.
     const draftKeys = (damage) => workshop.evaluate(async (damage) => {
       const db = await new Promise((resolve, reject) => {

@@ -746,7 +746,14 @@ export function connectPollingEditorSession<TRef extends { project: string }>(
 }
 
 export type DocumentPixel = [layer: number, x: number, y: number, color: number | { paletteIndex: number }];
+export class DocumentUndoConflict extends Error {
+  constructor(message: string, readonly recoveryRevision: number) {
+    super(message);
+  }
+}
+
 export type DocumentIntent =
+  | { action: "recover"; direction: "undo" | "redo"; expectedRevision: number }
   | { action: "receipt"; op: string }
   | Extract<EditorAction, { action: "structure" }>
   | {
@@ -1050,7 +1057,9 @@ export function openDocumentTransport(
           else if (data.type === "reply") {
             const p = pending.get(data.id);
             pending.delete(data.id);
-            if (data.error) p?.reject(new Error(data.error));
+            if (data.error && Number.isSafeInteger(data.recoveryRevision))
+              p?.reject(new DocumentUndoConflict(data.error, data.recoveryRevision));
+            else if (data.error) p?.reject(new Error(data.error));
             else p?.resolve(data);
           } else throw new Error("Unexpected document message");
         })

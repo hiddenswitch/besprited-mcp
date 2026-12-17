@@ -589,6 +589,48 @@ async function test() {
           await stalled.close();
         }
       }
+      // Conflict recovery is an explicit, revision-bound structural edit.
+      const author = await (peerBrowser ?? browser).newPage();
+      try {
+        await author.goto(appOrigin + "/#edit=menu");
+        await author.fill("#key", endpoints[0].token);
+        await author.click("#login button");
+        await author.waitForFunction(() => !document.querySelector("#save").disabled);
+        await author.evaluate(async () => {
+          window.recoverySession = await sessions.get("menu").ready;
+          await recoverySession.submit({ action: "paint", frame: 0, native: true,
+            pixels: [[0, 4, 5, 0xffffffff]] });
+        });
+        const overlapping = await artist.executeOperation({
+          ...paint, pixels: [{ x: 4, y: 5, rgba: [5, 6, 7, 255] }],
+        });
+        await author.waitForFunction(n => recoverySession.editor.getRevision() === n, overlapping.revision);
+        await author.evaluate(async () => {
+          try { await recoverySession.submit({ action: "undo" }); }
+          catch (error) { if (error.message.includes("Conflict")) return; throw error; }
+          throw Error("Overlapping undo was applied");
+        });
+        await author.getByRole("button", { name: "Recover undo on hidden layers" }).click();
+        await author.waitForFunction(() => document.querySelector("aside").textContent.includes("Hidden recovery layers created"));
+        const actual = await artist.executeOperation({ action: "capture" });
+        assert.equal(actual.revision, overlapping.revision + 1);
+        assert.equal(actual.png, overlapping.png);
+        const restored = await author.evaluate(async () => {
+          const s = recoverySession;
+          const tree = (await s.editor.executeOperation({ action: "list-layers" })).data;
+          const layer = tree.layers.at(-1);
+          await s.submit({ action: "structure", kind: "flags", index: layer.index, visible: true });
+          const pixel = await s.editor.executeOperation({
+            action: "inspect-document",
+            query: { mode: "composite", x: 4, y: 5, width: 1, height: 1 },
+          });
+          return [tree.layers.length, layer.visible, ...new Uint8Array(pixel.rawBytes)];
+        });
+        assert.deepEqual(restored, [2, false, 2, 3, 4, 255]);
+        console.log("Recovered inverse on a hidden replica layer without changing the composite");
+      } finally {
+        await author.close();
+      }
     } finally {
       await spectator.close();
       await artist.close();

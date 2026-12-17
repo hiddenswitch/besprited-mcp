@@ -48,12 +48,19 @@ async function test() {
       name,
       access: {
         board: ["read", "edit", "export"],
+        menu: ["read", "edit", "export"],
         kitchen: ["read", "edit", "export"],
         components: ["read", "edit", "export"],
       },
     };
     return { url: "ws://127.0.0.1:" + port, document: "board", token };
   });
+  const menu = path.join(root, "Riviera Menu.aseprite");
+  fs.copyFileSync(file, menu);
+  const viewerToken = randomBytes(32).toString("hex");
+  principals[createHash("sha256").update(viewerToken).digest("hex")] = {
+    name: "spectator", access: { menu: ["read"] },
+  };
   const cfg = path.join(root, "config.json");
   const kitchen = path.join(root, "Riviera Board.aseprite"),
     components = path.join(root, "Italian-components.aseprite");
@@ -63,7 +70,7 @@ async function test() {
   fs.writeFileSync(
     cfg,
     JSON.stringify({
-      documents: { board: file, kitchen, components },
+      documents: { board: file, kitchen, components, menu },
       origins: [origin, appOrigin],
       principals,
       sessionSeconds: Number(process.env.SHARED_SESSION_SECONDS || 900),
@@ -429,6 +436,42 @@ async function test() {
     assert.ok(status.writer.running && status.reader.running);
     assert.ok(status.writer.responseAgeMs >= 0);
     assert.equal(await activeFrame(pages[0]), 0);
+    // A read-only viewer should see the authoritative frame without
+    // downloading WASM, joining a Board or acquiring editing rights.
+    const spectator = await (peerBrowser ?? browser).newPage();
+    const assets = [];
+    spectator.on("request", request => assets.push(request.url()));
+    const menuEndpoint = { ...endpoints[2], document: "menu" };
+    const artist = await createDocumentBackend(menuEndpoint);
+    const guest = await createDocumentBackend({ ...menuEndpoint, token: viewerToken });
+    try {
+      await spectator.goto(appOrigin + "/#watch=menu");
+      await spectator.fill("#key", viewerToken);
+      await spectator.click("#login button");
+      const verifyViewer = async revision => {
+        await spectator.waitForFunction(n =>
+          document.querySelector("output").textContent.endsWith("revision " + n) &&
+          document.querySelector("main img")?.naturalWidth === 128, revision, { timeout: 12000 });
+        const src = await spectator.locator("main img").getAttribute("src");
+        const displayed = PNG.sync.read(Buffer.from(src.split(",")[1], "base64"));
+        const actual = await artist.executeOperation({ action: "capture" });
+        assert.deepEqual(displayed.data, PNG.sync.read(Buffer.from(actual.png, "base64")).data);
+      };
+      await verifyViewer(0);
+      assert.equal(await spectator.locator("iframe").count(), 0);
+      assert.equal(await spectator.locator("[data-doc]").count(), 1);
+      assert.ok(await spectator.locator("#save").isHidden());
+      assert.ok(!assets.some(url => /besprited[.](wasm|data|html)/.test(url)));
+      const paint = { action: "paint", layer: 0, pixels: [{ x: 4, y: 5, rgba: [2, 3, 4, 255] }] };
+      await assert.rejects(guest.executeOperation(paint));
+      await assert.rejects(guest.executeOperation({ action: "save" }));
+      await artist.executeOperation({ ...paint, expectedRevision: 0 });
+      await verifyViewer(1);
+    } finally {
+      await spectator.close();
+      await artist.close();
+      await guest.close();
+    }
     const viewer = await browser.newPage();
     await viewer.addInitScript(() =>
       Object.defineProperty(window, "SharedArrayBuffer", { value: undefined }),

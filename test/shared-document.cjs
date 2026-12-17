@@ -628,6 +628,31 @@ async function test() {
         });
         assert.deepEqual(restored, [2, false, 2, 3, 4, 255]);
         console.log("Recovered inverse on a hidden replica layer without changing the composite");
+        // Same-document navigation fires hashchange without a new login.
+        // Cancelling must preserve the editor. Confirming must drop its
+        // credentials and mount a fresh, non-editing view.
+        const switchMode = hash => author.evaluate(value => { location.hash = value; }, hash);
+        await switchMode("#watch=menu");
+        await author.locator("#switch:modal").waitFor();
+        await author.getByRole("button", { name: "Stay in editor" }).click();
+        assert.equal(await author.evaluate(() =>
+          location.hash === "#edit=menu" && recoverySession === sessions.get("menu").session
+        ), true);
+        await switchMode("#watch=menu");
+        await author.click("#switch-confirm");
+        await author.locator("#login").waitFor();
+        assert.equal(await author.locator("iframe").count(), 0);
+        assert.equal(await author.inputValue("#key"), "");
+        assert.ok(await author.locator("#viewOnly").isChecked());
+        await author.fill("#key", viewerToken);
+        await author.click("#login button");
+        await author.waitForFunction(() => document.querySelector("main img")?.naturalWidth > 0);
+        assert.ok(await author.locator("#save").isHidden());
+        await switchMode("#edit=menu");
+        await author.locator("#login").waitFor();
+        assert.equal(await author.locator("main img").count(), 0);
+        assert.ok(await author.locator("#viewOnly").isEnabled());
+        console.log("Same-tab Menu switches preserved the editor on cancel and required fresh sign-in");
       } finally {
         await author.close();
       }

@@ -510,6 +510,9 @@ async function test() {
     assert.ok((await workshop.locator("aside a").getAttribute("download")).startsWith("kitchen-"));
     await discard.click();
     await discard.waitFor({ state: "detached", timeout: 5000 });
+    await workshop.waitForFunction(() => !document.querySelector("#save").disabled, null, {
+      timeout: 10000,
+    });
     // A revoked session must stop retrying. After the owner restores access,
     // explicitly selecting that tab should open a fresh, verified replica.
     const originalConfig = fs.readFileSync(cfg);
@@ -521,7 +524,8 @@ async function test() {
       fs.renameSync(cfg + ".next", cfg);
     };
     replaceConfig(JSON.stringify(revoked));
-    await workshop.click("#save");
+    // Idle sessions recheck access every second. Clicking Save here can
+    // race that check and wait forever on a correctly disabled button.
     await workshop.waitForFunction(
       () => document.querySelector("output").textContent.includes("select the tab to reopen"),
       null,

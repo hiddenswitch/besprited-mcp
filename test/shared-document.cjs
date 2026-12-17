@@ -682,6 +682,29 @@ async function test() {
       }
       // Conflict recovery is an explicit, revision-bound structural edit.
       const author = await (peerBrowser ?? browser).newPage();
+      await author.addInitScript(() => {
+        if (window !== window.top) return;
+        window.Worker = class extends Worker {
+          constructor(url, options) {
+            super(url, options);
+            this.peer = options?.name === "besprited-document";
+          }
+          postMessage(message, ...args) {
+            if (this.peer && window.retryWires && typeof message === "string") {
+              const request = JSON.parse(message);
+              if (request.dependencies && window.retryWires.push(message) === 1) {
+                this.dispatchEvent(new MessageEvent("message", { data: { type: "close", code: 1006 } }));
+                return;
+              }
+              if (request.version && window.retryWires.length === 1) {
+                window.releaseJoin = () => super.postMessage(message);
+                return;
+              }
+            }
+            return super.postMessage(message, ...args);
+          }
+        };
+      });
       try {
         await author.goto(appOrigin + "/#edit=menu");
         await author.fill("#key", endpoints[0].token);
@@ -842,6 +865,60 @@ async function test() {
         assert.deepEqual([...Buffer.from(raw.rawBase64, "base64")], [17,34,51,255,68,85,102,255]);
         assert.equal(await author.getByRole("button", { name: "Discard draft" }).count(), 0);
         console.log("Recovered a rejected stroke on a hidden layer without changing the visible artwork");
+        const burst = await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          const stroke = (x, color) => session.submit({
+            action: "paint", native: true, frame: 0, pixels: [[0, x, 12, color]],
+          });
+          const replies = await Promise.allSettled([
+            stroke(10, 0xff112233), stroke(11, 0xff112244), stroke(10, 0xff112255),
+          ]);
+          return replies.map(r => r.status === "fulfilled" ? r.value.revision : r.reason.message);
+        });
+        assert.deepEqual(burst, [1,2,3].map(n => recovered.revision + n));
+        const readBurst = async () => {
+          const result = await artist.executeOperation({ action: "inspect-document",
+            query: { mode: "layer-raw", target: 0, x: 10, y: 12, width: 2, height: 1 } });
+          return [...Buffer.from(result.rawBase64, "base64")];
+        };
+        assert.deepEqual(await readBurst(), [85,34,17,255,68,34,17,255]);
+        await author.evaluate(async () => (await sessions.get("menu").ready).submit({ action: "undo" }));
+        assert.deepEqual(await readBurst(), [51,34,17,255,68,34,17,255]);
+        console.log("Queued overlapping native strokes committed in order with independent undo");
+        await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          window.retryWires = [];
+          const stroke = color => session.submit({ action: "paint", native: true, frame: 0,
+            pixels: [[0, 10, 12, color]] }).then(r => r.revision, e => e.message);
+          window.interrupted = Promise.all([stroke(0xff112266), stroke(0xff112277)]);
+        });
+        await author.waitForFunction(() => !!window.releaseJoin, null, { timeout: 5000 });
+        const competing = await artist.executeOperation({
+          ...paint, pixels: [{ x: 10, y: 12, rgba: [4, 5, 6, 255] }],
+        });
+        const retry = await author.evaluate(async () => {
+          window.releaseJoin();
+          return { result: await window.interrupted, wires: window.retryWires };
+        });
+        assert.equal(retry.wires.length, 2);
+        assert.equal(retry.wires[0], retry.wires[1]);
+        assert.equal(retry.result[0], competing.revision - 1);
+        assert.match(retry.result[1], /Conflict at layer 0, pixel 10,12/);
+        assert.deepEqual(await readBurst(), [4,5,6,255,68,34,17,255]);
+        await author.getByRole("button", { name: "Discard draft" }).waitFor();
+        console.log("Reconnected stroke kept its base and receipts and protected a competing edit");
+        const limit = await author.evaluate(async () => {
+          window.retryWires = undefined;
+          const session = await sessions.get("menu").ready;
+          const results = await Promise.allSettled(Array.from({ length: 65 }, (_, i) =>
+            session.submit({ action: "paint", native: true, frame: 0, pixels: [[0, 10, 12, 0xffaabb00 + i]] })));
+          return results.map(r => r.status === "fulfilled" ? r.value.revision : r.reason.message);
+        });
+        assert.deepEqual(limit.slice(0, 64), Array.from({ length: 64 }, (_, i) => competing.revision + i + 1));
+        assert.match(limit[64], /queue full/);
+        assert.deepEqual(await readBurst(), [63,187,170,255,68,34,17,255]);
+        assert.equal(await author.getByRole("button", { name: "Discard draft" }).count(), 2);
+        console.log("Queue retained the 65th stroke as a draft after 64 ordered commits");
       } finally {
         await author.close();
       }

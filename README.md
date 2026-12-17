@@ -130,6 +130,8 @@ const layers = await session.executeOperation({ action: "list-layers" });
 session.close();
 ```
 
+Each editor queues up to 64 native strokes. Rapid strokes can revisit pixels from that tab's earlier queued gestures. Each submission retains its original base and names only acknowledged predecessors, including on reconnect. A competing write still rejects the entire stroke. A full queue sends the extra gesture to draft recovery. MCP revision guards remain strict.
+
 Shared pixel conflicts return `DocumentPixelConflict` with the current `revision`, zero-based `frame` and sorted `conflictRanges` as `[layer, y, x, length]` rows. The shared MCP backend returns the same fields in the tool error's structured content. A strict stale revision check precedes pixel conflict detection.
 
 For a native stroke received through `onDraft`, use `session.previewDraft(draft)` to obtain isolated before/after RGBA crops of the affected layers and their shared revision. On explicit approval call `session.recoverDraft(draft, preview.revision)` to create hidden copies. Only after success should the host invoke the draft discard callback. Keep the draft if the revision, generation or structure check fails. Preview is limited to four megapixels. Recovery uses the original operation ID for deduplication. Do not auto-retry rejected strokes.

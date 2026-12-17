@@ -1130,12 +1130,14 @@ export function openDocumentTransport(
   connect();
   return {
     ready,
-    request(intent: DocumentIntent, base: number, id = makeUuid()): Promise<DocumentReply> {
+    request(
+      intent: DocumentIntent, base: number, id = makeUuid(), dependencies?: [number, string][],
+    ): Promise<DocumentReply> {
       return new Promise((resolve, reject) => {
         if (closed || !generation) return reject(new Error("Document offline"));
         if (pending.has(id) || pending.size >= 64)
           return reject(new Error("Document request queue full or duplicate ID"));
-        const wire = JSON.stringify({ ...intent, id, base, generation });
+        const wire = JSON.stringify({ ...intent, id, base, generation, dependencies });
         const timeout = setTimeout(() => {
           // Expire this operation without abandoning the verified replica.
           // Never resend an expired mutation. Its receipt may still arrive.
@@ -1378,27 +1380,44 @@ export async function connectSharedIframe(
     }
   };
   let submitted = Promise.resolve();
+  const strokes = new Set<{ id: string; revision?: number }>();
   function enqueue(intent: DocumentIntent, id: string) {
     const base = revision;
     const draft =
       intent.action === "paint" ? { id, base, intent, generation: initial.generation } : undefined;
     const stored = draft && drafts ? drafts.put(draft).catch(unavailable) : undefined;
-    const run = submitted.then(async () => {
+    // Only this replica's pending gestures can be predecessors. Keep the
+    // original base even when a remote edit arrives before transmission.
+    const native = intent.action === "paint" && intent.native && intent.expectedRevision === undefined;
+    const full = native && strokes.size >= 64;
+    const predecessors = native && !full ? [...strokes] : [];
+    const stroke: { id: string; revision?: number } | undefined =
+      native && !full ? { id } : undefined;
+    if (stroke) strokes.add(stroke);
+    const run = (full ? Promise.resolve() : submitted).then(async () => {
       await stored;
+      if (full) throw new Error("Shared stroke queue full. Recover the draft after syncing.");
       if (intent.action === "paint" && intent.pixels.length > 32768)
         throw new Error("Shared strokes are limited to 32,768 changed pixels");
+      const dependencies: [number, string][] = [];
+      for (const prior of predecessors)
+        if (prior.revision !== undefined && prior.revision > base)
+          dependencies.push([prior.revision, prior.id]);
       const reply = await transport.request(
         intent,
         intent.action === "paint" || intent.action === "structure" ? base : revision,
         id,
+        dependencies.length ? dependencies : undefined,
       );
+      if (stroke) stroke.revision = reply.revision;
       if (draft && drafts) await drafts.remove(id).catch(unavailable);
       await queue;
       return reply;
     });
-    submitted = run.then(
-      () => {},
+    const settled = run.then(
+      () => { if (stroke) strokes.delete(stroke); },
       (e) => {
+        if (stroke) strokes.delete(stroke);
         if (draft && drafts && endpoint.onDraft) {
           onError(e);
           endpoint.onDraft(draft, async () => {
@@ -1407,6 +1426,7 @@ export async function connectSharedIframe(
         } else onError(e, intent);
       },
     );
+    if (!full) submitted = settled;
     return run;
   }
   const submit = (intent: DocumentIntent) => enqueue(intent, makeUuid());

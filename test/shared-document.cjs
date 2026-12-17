@@ -335,24 +335,33 @@ async function test() {
     // Hold the actual brush intent, then force a stale revision. Inspect
     // the displayed pixels, since document queries exclude local previews.
     const painter = pages[0].frames()[1];
-    await painter.evaluate(() => {
+    const holdStroke = () => painter.evaluate(() => {
+      delete window.rejectTestStroke;
       const send = Module.documentIntent;
       Module.documentIntent = (json) => {
         Module.documentIntent = send;
         window.rejectTestStroke = () => send(JSON.stringify({ ...JSON.parse(json), expectedRevision: 0 }));
       };
     });
-    const checkStroke = async (color) => {
+    const checkStroke = async (color, entire = false) => {
       for (let attempt = 0; attempt < 25; attempt++) {
         const image = PNG.sync.read(await canvas.screenshot());
         let matches = true;
-        for (let offset = 4; offset < 60; offset++)
+        for (let offset = entire ? 0 : 4; offset <= (entire ? 70 : 59); offset++)
           if (image.data.readUInt32BE(4 * (image.width * y + x + offset)) !== color) matches = false;
         if (matches) return;
         await delay(50);
       }
       assert.fail("Unexpected stroke pixels on the painting peer");
     };
+    const rejectStroke = async () => {
+      await painter.evaluate(() => window.rejectTestStroke());
+      await pages[0].waitForFunction(() => errors.length);
+      assert.deepEqual(await pages[0].evaluate(() => errors.splice(0)), ["Stale revision"]);
+      await checkStroke(0x8b183aff, true);
+      await check(1);
+    };
+    await holdStroke();
     await checkStroke(0x8b183aff);
     await pages[0].mouse.move(x, y);
     await pages[0].mouse.down();
@@ -361,11 +370,29 @@ async function test() {
     await painter.waitForFunction(() => !!window.rejectTestStroke);
     await pages[0].mouse.move(x + 88, y + 32);
     await checkStroke(0xffffffff);
-    await painter.evaluate(() => window.rejectTestStroke());
-    await pages[0].waitForFunction(() => errors.length);
-    assert.deepEqual(await pages[0].evaluate(() => errors.splice(0)), ["Stale revision"]);
-    await checkStroke(0x8b183aff);
-    await check(1);
+    await rejectStroke();
+
+    // The 300 ms touch leave must not erase the last pixel while the
+    // server is still deciding. Then switch back to a real mouse stroke.
+    await holdStroke();
+    await painter.evaluate(async ([x, y]) => {
+      const canvas = document.querySelector("canvas");
+      const finger = (type, dx) => canvas.dispatchEvent(new PointerEvent(type, {
+        pointerType: "touch", pointerId: 12, clientX: x + dx, clientY: y,
+        buttons: type === "pointerup" ? 0 : 1, bubbles: true, cancelable: true,
+      }));
+      finger("pointerdown", 0);
+      for (let dx = 5; dx <= 70; dx += 5) {
+        finger("pointermove", dx);
+        await new Promise(requestAnimationFrame);
+      }
+      finger("pointerup", 70);
+    }, [x, y]);
+    await painter.waitForFunction(() => !!window.rejectTestStroke);
+    await delay(450);
+    await checkStroke(0xffffffff, true);
+    await rejectStroke();
+
     await pages[0].mouse.move(x, y);
     await pages[0].mouse.down();
     await pages[0].mouse.move(x + 20, y, { steps: 12 });

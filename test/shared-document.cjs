@@ -689,6 +689,18 @@ async function test() {
             super(url, options);
             this.peer = options?.name === "besprited-document";
           }
+          set onmessage(callback) {
+            super.onmessage = event => {
+              if (this.peer && window.loseReply && typeof event.data.data === "string") {
+                const reply = JSON.parse(event.data.data);
+                if (reply.type === "reply" && reply.id === window.loseReply) {
+                  window.lostRevision = reply.revision;
+                  return;
+                }
+              }
+              callback(event);
+            };
+          }
           postMessage(message, ...args) {
             if (this.peer && window.retryWires && typeof message === "string") {
               const request = JSON.parse(message);
@@ -799,6 +811,14 @@ async function test() {
         } finally {
           probe.close();
         }
+        // A denied database must still allow comparison and recovery in this tab.
+        await author.evaluate(() => {
+          const open = IDBFactory.prototype.open;
+          IDBFactory.prototype.open = function (name, ...rest) {
+            if (name === "besprited-drafts") throw new DOMException("Storage disabled", "SecurityError");
+            return open.call(this, name, ...rest);
+          };
+        });
         await author.fill("#key", endpoints[0].token);
         await author.click("#login button");
         await author.waitForFunction(() => !document.querySelector("#save").disabled);
@@ -835,6 +855,14 @@ async function test() {
           }
           throw Error("Stale draft accepted");
         });
+        const unsent = author.locator("aside a[download]");
+        await unsent.waitFor({ timeout: 5000 });
+        const [file] = await Promise.all([author.waitForEvent("download", { timeout: 5000 }), unsent.click()]);
+        const downloaded = JSON.parse(fs.readFileSync(await file.path(), "utf8"));
+        assert.equal(downloaded.base, prior.revision);
+        assert.ok(downloaded.id && downloaded.generation);
+        assert.deepEqual(downloaded.intent.pixels[0], [0, 8, 7, 0xff332211]);
+        assert.match(await unsent.locator("..").textContent(), /Only in this tab/);
         await author.getByRole("button", { name: "Compare stroke" }).click();
         await author.locator("#compare:modal").waitFor({ timeout: 5000 });
         const panels = await author.locator("#compare canvas").evaluateAll(nodes =>
@@ -919,6 +947,46 @@ async function test() {
         assert.deepEqual(await readBurst(), [63,187,170,255,68,34,17,255]);
         assert.equal(await author.getByRole("button", { name: "Discard draft" }).count(), 2);
         console.log("Queue retained the 65th stroke as a draft after 64 ordered commits");
+        // Re-enable profile storage. Lose the first acknowledgment, then
+        // reload with two untransmitted gestures in reverse UUID order.
+        const reopenMenu = async () => {
+          await author.reload();
+          await author.fill("#key", endpoints[0].token);
+          await author.click("#login button");
+          await author.waitForFunction(() => !document.querySelector("#save").disabled);
+        };
+        await reopenMenu();
+        const ids = await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()].sort().reverse();
+          window.loseReply = ids[0];
+          window.written = 0;
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === "strokes")
+              this.transaction.addEventListener("complete", () => window.written++);
+            return put.apply(this, args);
+          };
+          const original = crypto.randomUUID;
+          let i = 0;
+          crypto.randomUUID = () => ids[i++];
+          try {
+            for (const color of [0xffaa1111, 0xffaa2222, 0xffaa3333])
+              void session.submit({ action: "paint", native: true, frame: 0, pixels: [[0, 10, 12, color]] });
+          } finally {
+            crypto.randomUUID = original;
+          }
+          return ids;
+        });
+        await author.waitForFunction(() => window.written === 3 && window.lostRevision, null, { timeout: 5000 });
+        const committed = await author.evaluate(() => window.lostRevision);
+        await reopenMenu();
+        await author.waitForFunction(() => document.querySelectorAll("aside a[download]").length === 2);
+        assert.deepEqual(await author.locator("aside a[download]").evaluateAll(links => links.map(a => a.download)),
+          ids.slice(1).map(id => "menu-" + id + ".json"));
+        assert.equal((await artist.getStatus()).revision, committed);
+        assert.deepEqual(await readBurst(), [17,17,170,255,68,34,17,255]);
+        console.log("Reload reconciled the lost receipt and preserved drawing order for two unsent strokes");
       } finally {
         await author.close();
       }
@@ -1017,6 +1085,34 @@ async function test() {
       { timeout: 10000 },
     );
     await viewer.close();
+    // Simulate a profile that can open the database but cannot commit a write.
+    await workshop.evaluate(async () => {
+      const session = await sessions.get("kitchen").ready;
+      const transaction = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = function (...args) {
+        if (this.name === "besprited-drafts" && args[1] === "readwrite")
+          throw new DOMException("Quota exceeded", "QuotaExceededError");
+        return transaction.apply(this, args);
+      };
+      try {
+        await session.submit({ action: "paint", frame: 0, native: true,
+          pixels: [[0, 1, 1, 1]], expectedRevision: 0 });
+        throw Error("Stale paint accepted");
+      } catch (e) {
+        if (!/Stale revision/.test(e.message)) throw e;
+      }
+    });
+    const transient = workshop.getByRole("button", { name: "Discard draft" });
+    await transient.waitFor({ timeout: 5000 });
+    assert.match(await transient.locator("..").textContent(), /Only in this tab/);
+    await transient.click();
+    await transient.waitFor({ state: "detached", timeout: 5000 });
+    await workshop.reload();
+    await workshop.fill("#key", endpoints[0].token);
+    await workshop.click("form button");
+    await progress(1, 1);
+    assert.equal(await transient.count(), 0);
+    console.log("Quota failure retained the full draft in memory and allowed discard");
     // A rejected optimistic stroke survives a new browser session on this profile.
     await workshop.evaluate(async () => {
       const session = await sessions.get("kitchen").ready;

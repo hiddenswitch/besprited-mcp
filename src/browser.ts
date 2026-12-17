@@ -798,7 +798,7 @@ export interface DocumentEndpoint {
   url: string;
   document: string;
   token: string;
-  onDraft?: (draft: DocumentDraft, discard: () => Promise<void>) => void;
+  onDraft?: (draft: DocumentDraft, discard: () => Promise<void>, persisted: boolean) => void;
   onConnection?: (state: "online" | "offline", terminal?: boolean) => void;
   onProgress?: (progress: { revision: number; saved: number; pending: number }) => void;
 }
@@ -1168,6 +1168,8 @@ export function openDocumentTransport(
 
 export interface DocumentDraft {
   id: string;
+  queuedAt?: number;
+  sequence?: number;
   generation: string;
   base: number;
   intent: Extract<DocumentIntent, { action: "paint" }>;
@@ -1243,6 +1245,10 @@ async function draftStore(endpoint: DocumentEndpoint) {
           unreadable++;
         }
       }
+      // IndexedDB orders keys by random operation ID. Older encrypted
+      // records have no timestamp and keep their existing relative order.
+      drafts.sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0) ||
+        (a.sequence ?? 0) - (b.sequence ?? 0));
       return { drafts, unreadable };
     },
     remove: (id: string) => transact("readwrite", (s) => s.delete(prefix + id)),
@@ -1354,8 +1360,12 @@ export async function connectSharedIframe(
   revision = initial.snapshotRevision;
   const bytes = initial.bytes;
   let drafts: Awaited<ReturnType<typeof draftStore>> | undefined;
-  const unavailable = () =>
+  let warned = false;
+  const unavailable = () => {
+    if (warned) return;
+    warned = true;
     onError(new Error("Draft storage unavailable. Download rejected strokes before closing."));
+  };
   const restoreDrafts = async () => {
     if (!endpoint.onDraft) return;
     try {
@@ -1373,19 +1383,27 @@ export async function connectSharedIframe(
         }
         endpoint.onDraft(draft, async () => {
           await drafts?.remove(draft.id);
-        });
+        }, true);
       }
     } catch {
       unavailable();
     }
   };
   let submitted = Promise.resolve();
+  let sequence = 0;
   const strokes = new Set<{ id: string; revision?: number }>();
   function enqueue(intent: DocumentIntent, id: string) {
     const base = revision;
-    const draft =
-      intent.action === "paint" ? { id, base, intent, generation: initial.generation } : undefined;
-    const stored = draft && drafts ? drafts.put(draft).catch(unavailable) : undefined;
+    const draft = intent.action === "paint" ? {
+      id, base, intent, generation: initial.generation,
+      queuedAt: performance.timeOrigin + performance.now(), sequence: ++sequence,
+    } : undefined;
+    // A blocked database or failed transaction leaves a usable in-memory
+    // draft. Only delete a record after its write transaction completed.
+    let persisted = false;
+    const stored = draft && drafts
+      ? drafts.put(draft).then(() => { persisted = true; }, unavailable)
+      : undefined;
     // Only this replica's pending gestures can be predecessors. Keep the
     // original base even when a remote edit arrives before transmission.
     const native = intent.action === "paint" && intent.native && intent.expectedRevision === undefined;
@@ -1410,7 +1428,7 @@ export async function connectSharedIframe(
         dependencies.length ? dependencies : undefined,
       );
       if (stroke) stroke.revision = reply.revision;
-      if (draft && drafts) await drafts.remove(id).catch(unavailable);
+      if (persisted) await drafts?.remove(id).catch(unavailable);
       await queue;
       return reply;
     });
@@ -1418,11 +1436,11 @@ export async function connectSharedIframe(
       () => { if (stroke) strokes.delete(stroke); },
       (e) => {
         if (stroke) strokes.delete(stroke);
-        if (draft && drafts && endpoint.onDraft) {
+        if (draft && endpoint.onDraft) {
           onError(e);
           endpoint.onDraft(draft, async () => {
-            await drafts?.remove(id);
-          });
+            if (persisted) await drafts?.remove(id);
+          }, persisted);
         } else onError(e, intent);
       },
     );

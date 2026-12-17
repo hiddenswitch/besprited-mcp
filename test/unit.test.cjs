@@ -880,3 +880,30 @@ test("a pending checkpoint rename holds the mount barrier without blocking timer
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("comparison sheets reject a document switch at the same revision", async () => {
+  let reads = 0;
+  const server = new pkg.BespritedMcpServer({
+    backend: {
+      async executeOperation(action) {
+        if (reads) {
+          assert.equal(action.expectedRevision, 7);
+          assert.equal(action.query.frame, 3);
+        }
+        return {
+          png: "", revision: 7, mountId: ++reads === 1 ? "board" : "components",
+          data: { frame: 3, rect: { x: 0, y: 0, width: 1, height: 1 } },
+          rawBase64: Buffer.alloc(4).toString("base64"),
+        };
+      },
+    },
+  });
+  const { result } = await server.handlePayload({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "besprited_capture_region", arguments: { variants: [{}, {}] } },
+  });
+  assert.equal(reads, 2);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Document changed/);
+  assert.equal(result.content.some(c => c.type === "image"), false);
+});

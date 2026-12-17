@@ -59,6 +59,7 @@ export interface LaunchBespritedPlaywrightOptions {
 export interface BespritedPlaywrightHost {
   executeOperation(action: EditorAction): Promise<{
     png: string;
+    mountId?: string;
     rawBase64?: string;
     data?: Record<string, unknown>;
     revision: number;
@@ -598,7 +599,7 @@ export async function launchBespritedPlaywrightHost(
         if (validated.action === "paint" && validated.expectedMount !== undefined && validated.expectedMount !== mountId)
           throw new Error("Stale preview for a different document mount.");
         if (
-          (validated.action === "paint" || validated.action === "structure") &&
+          "expectedRevision" in validated &&
           validated.expectedRevision !== undefined &&
           validated.expectedRevision !== revision
         ) {
@@ -606,10 +607,14 @@ export async function launchBespritedPlaywrightHost(
             `Stale revision: expected revision ${validated.expectedRevision}, but current revision is ${revision}.`
           );
         }
+        if ("minimumRevision" in validated && validated.minimumRevision !== undefined &&
+            revision < validated.minimumRevision)
+          throw new Error("Minimum revision unavailable");
         const res = await evaluateOperationWithWatchdog(validated, source);
         mirrorCapture(res.png);
         return {
           png: res.png,
+          ...(validated.action === "inspect-document" ? { mountId } : {}),
           ...(res.rawBase64 !== undefined ? { rawBase64: res.rawBase64 } : {}),
           ...(res.data ? { data: res.data } : {}),
           revision: res.revision ?? revision,

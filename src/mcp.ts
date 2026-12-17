@@ -25,6 +25,7 @@ import {
   normalizePaintPixels,
   paintDefault,
   parseEditorAction,
+  readRevisionSchema,
   rgbaTupleSchema,
 } from "./operations";
 import { callBespritedUnixSocket } from "./playwright";
@@ -57,6 +58,7 @@ export interface JsonRpcErrorResponse {
 export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 
 export interface BespritedOperationExecutionResult {
+  mountId?: string;
   png: string;
   rawBase64?: string;
   data?: Record<string, unknown>;
@@ -184,6 +186,11 @@ const PAINT_BATCHES = {
   },
 };
 
+const readRevisions = {
+  expectedRevision: { type: "integer", minimum: 0, description: "Require exactly this revision." },
+  minimumRevision: { type: "integer", minimum: 0, description: "Reject revisions below this value." },
+};
+
 const TOOL_DESCRIPTORS = [
   {
     name: "besprited_capture",
@@ -191,7 +198,7 @@ const TOOL_DESCRIPTORS = [
       "Capture the current live Besprited SDL editor UI viewport (including panels, zoom, overlays) as a PNG without modifying the document. For clean pixel-art crops independent of editor viewport/panels, use besprited_capture_region.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: readRevisions,
       additionalProperties: false,
     },
   },
@@ -202,6 +209,7 @@ const TOOL_DESCRIPTORS = [
     inputSchema: {
       type: "object",
       properties: {
+        ...readRevisions,
         x: { type: "integer", minimum: 0, description: "Native 1x top-left X coordinate (default 0)." },
         y: { type: "integer", minimum: 0, description: "Native 1x top-left Y coordinate (default 0)." },
         width: { type: "integer", minimum: 1, description: "Native 1x crop width (defaults to remaining sprite width)." },
@@ -591,7 +599,7 @@ const TOOL_DESCRIPTORS = [
       "List the full nested layer and layer-group hierarchy of the open .ase/.aseprite document, including post-order layer indices, slash-separated group paths (e.g. 'Interior outlines/In - Board'), visibility, lock, and collapse state.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: readRevisions,
       additionalProperties: false,
     },
   },
@@ -760,7 +768,7 @@ const TOOL_DESCRIPTORS = [
       "Explicitly trigger Besprited's native document Save / Save-Copy handshake and return the live SDL viewport PNG and saved revision.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: readRevisions,
       additionalProperties: false,
     },
   },
@@ -952,20 +960,49 @@ export class BespritedMcpServer {
     }
   }
 
-  private async runInspect(query: Record<string, unknown>): Promise<{
+  private async runInspect(
+    query: Record<string, unknown>,
+    bounds: { expectedRevision?: number; minimumRevision?: number } = {}
+  ): Promise<{
+    mountId?: string;
     revision?: number;
     data: Record<string, unknown>;
     raw: Uint8Array;
   }> {
     const res = await this.backend.executeOperation({
       action: "inspect-document",
+      ...bounds,
       query,
     });
     const raw = res.rawBase64 ? new Uint8Array(Buffer.from(res.rawBase64, "base64")) : new Uint8Array(0);
-    return { data: res.data ?? {}, raw, revision: res.revision };
+    return { data: res.data ?? {}, raw, revision: res.revision, mountId: res.mountId };
   }
 
   private async handleCaptureRegion(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const bounds = readRevisionSchema.parse(args);
+    let revision = bounds.expectedRevision;
+    let mountId: string | undefined;
+    let pinnedFrame: number | undefined;
+    let started = false;
+    const inspect = async (query: Record<string, unknown>) => {
+      const result = await this.runInspect(
+        pinnedFrame === undefined ? query : { ...query, frame: pinnedFrame },
+        revision === undefined ? bounds : { ...bounds, expectedRevision: revision }
+      );
+      if (started && result.mountId !== mountId)
+        throw new Error("Document changed during capture. Retry the entire sheet.");
+      mountId = result.mountId;
+      if ((started || revision !== undefined) && result.revision !== revision)
+        throw new Error("Revision changed during capture. Retry the entire sheet.");
+      if (bounds.minimumRevision !== undefined && (result.revision ?? -1) < bounds.minimumRevision)
+        throw new Error("Minimum revision unavailable");
+      if (pinnedFrame !== undefined && result.data.frame !== pinnedFrame)
+        throw new Error("Frame changed during capture. Retry the entire sheet.");
+      if (typeof result.data.frame === "number") pinnedFrame = result.data.frame;
+      revision = result.revision;
+      started = true;
+      return result;
+    };
     const requestedZoom =
       typeof args.zoom === "number" ? Math.max(1, Math.min(32, Math.trunc(args.zoom))) : DEFAULT_REVIEW_ZOOM;
     const maxDimension =
@@ -989,7 +1026,7 @@ export class BespritedMcpServer {
       let frame = 0;
       for (let i = 0; i < args.rects.length; i++) {
         const r = args.rects[i] as Record<string, unknown>;
-        const { data, raw } = await this.runInspect({
+        const { data, raw } = await inspect({
           mode: "composite",
           ...baseFilter,
           x: r.x,
@@ -1028,7 +1065,7 @@ export class BespritedMcpServer {
         return {
           isError: false,
           content,
-          structuredContent: { spriteWidth, spriteHeight, frame, crops: items },
+          structuredContent: { revision, spriteWidth, spriteHeight, frame, crops: items },
         };
       }
 
@@ -1038,6 +1075,7 @@ export class BespritedMcpServer {
         maxDimension,
       });
       const structured = {
+        revision,
         spriteWidth,
         spriteHeight,
         frame,
@@ -1070,7 +1108,7 @@ export class BespritedMcpServer {
       let frame = 0;
       for (let i = 0; i < args.variants.length; i++) {
         const v = args.variants[i] as Record<string, unknown>;
-        const { data, raw } = await this.runInspect({
+        const { data, raw } = await inspect({
           mode: "composite",
           ...baseFilter,
           ...(typeof args.x === "number" ? { x: args.x } : {}),
@@ -1103,6 +1141,7 @@ export class BespritedMcpServer {
           },
         ],
         structuredContent: {
+          revision,
           spriteWidth,
           spriteHeight,
           frame,
@@ -1117,7 +1156,7 @@ export class BespritedMcpServer {
     }
 
     // Single native crop
-    const { data, raw } = await this.runInspect({
+    const { data, raw } = await inspect({
       mode: "composite",
       ...baseFilter,
       ...(typeof args.x === "number" ? { x: args.x } : {}),
@@ -1161,6 +1200,7 @@ export class BespritedMcpServer {
         isError: false,
         content,
         structuredContent: {
+          revision,
           spriteWidth,
           spriteHeight,
           frame,
@@ -1178,6 +1218,7 @@ export class BespritedMcpServer {
     const scaled = scaleNearestNeighbor(raw, sourceRect.width, sourceRect.height, z.actualZoom);
     const pngBase64 = encodeRgbaToPngBase64(scaled.rgba, scaled.width, scaled.height);
     const structured = {
+      revision,
       spriteWidth,
       spriteHeight,
       frame,
@@ -2007,6 +2048,7 @@ export function createSocketMcpBackend(
       }
       return {
         png: res.png,
+        ...(typeof res.mountId === "string" ? { mountId: res.mountId } : {}),
         ...(typeof res.rawBase64 === "string" ? { rawBase64: res.rawBase64 } : {}),
         ...(res.data && typeof res.data === "object"
           ? { data: res.data as Record<string, unknown> }

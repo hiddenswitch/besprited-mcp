@@ -38,6 +38,11 @@ export const paintBatchSchema = z.object({
 });
 export type PaintBatch = z.infer<typeof paintBatchSchema>;
 
+export const readRevisionSchema = z.object({
+  expectedRevision: z.number().int().nonnegative().safe().optional(),
+  minimumRevision: z.number().int().nonnegative().safe().optional(),
+});
+
 export const editorActions = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("structure"),
@@ -62,9 +67,9 @@ export const editorActions = z.discriminatedUnion("action", [
     after: z.number().int().min(-1).max(65535).optional(),
     expectedRevision: z.number().int().min(0).optional(),
   }),
-  z.object({ action: z.literal("capture") }),
-  z.object({ action: z.literal("list-layers") }),
-  z.object({
+  readRevisionSchema.extend({ action: z.literal("capture") }),
+  readRevisionSchema.extend({ action: z.literal("list-layers") }),
+  readRevisionSchema.extend({
     action: z.literal("inspect-document"),
     query: z.record(z.string(), z.unknown()),
   }),
@@ -96,7 +101,7 @@ export const editorActions = z.discriminatedUnion("action", [
     action: z.literal("redo"),
     steps: undoSteps.default(1),
   }),
-  z.object({ action: z.literal("save") }),
+  readRevisionSchema.extend({ action: z.literal("save") }),
 ]);
 
 export type EditorAction = z.infer<typeof editorActions>;

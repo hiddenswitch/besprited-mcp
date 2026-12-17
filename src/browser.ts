@@ -755,6 +755,8 @@ export class DocumentUndoConflict extends Error {
   }
 }
 
+type ReadRevision = { expectedRevision?: number; minimumRevision?: number };
+
 export type DocumentIntent =
   | { action: "recover"; direction: "undo" | "redo"; expectedRevision: number }
   | { action: "receipt"; op: string }
@@ -768,7 +770,7 @@ export type DocumentIntent =
       collapsed?: boolean;
       expectedRevision?: number;
     }
-  | { action: "layers" }
+  | ({ action: "layers" } & ReadRevision)
   | {
       action: "paint";
       frame: number;
@@ -776,9 +778,10 @@ export type DocumentIntent =
       native: boolean;
       expectedRevision?: number;
     }
-  | { action: "undo" | "redo" | "save" | "status" }
-  | { action: "inspect"; query: Record<string, unknown> }
-  | { action: "render"; frame: number };
+  | { action: "undo" | "redo" | "status" }
+  | ({ action: "save" } & ReadRevision)
+  | ({ action: "inspect"; query: Record<string, unknown> } & ReadRevision)
+  | ({ action: "render"; frame: number } & ReadRevision);
 export interface DocumentEndpoint {
   url: string;
   document: string;
@@ -1470,16 +1473,19 @@ export function networkOperations(
   request: (intent: DocumentIntent) => Promise<DocumentReply>,
 ): DocumentOperation {
   return async (action) => {
+    const bounds: ReadRevision = {};
+    if ("minimumRevision" in action) bounds.minimumRevision = action.minimumRevision;
+    if ("expectedRevision" in action) bounds.expectedRevision = action.expectedRevision;
     let frame = 0;
     let committed: number | undefined;
     let saved: number | undefined;
     switch (action.action) {
       case "list-layers": {
-        const reply = await request({ action: "layers" });
+        const reply = await request({ action: "layers", ...bounds });
         return { png: "", data: reply.data, revision: reply.revision };
       }
       case "inspect-document": {
-        const reply = await request({ action: "inspect", query: action.query });
+        const reply = await request({ action: "inspect", query: action.query, ...bounds });
         return {
           png: "",
           data: reply.data,
@@ -1570,7 +1576,9 @@ export function networkOperations(
     }
     let rendered: DocumentReply;
     try {
-      rendered = await request({ action: "render", frame });
+      // The image accompanying a write can be newer than the saved edit.
+      // Only an explicit capture constrains the render itself.
+      rendered = await request({ action: "render", frame, ...(action.action === "capture" ? bounds : {}) });
     } catch (error) {
       if (saved === undefined) throw error;
       throw new Error(`Saved revision ${saved}. Retry capture only. ${String(error)}`);
@@ -1612,11 +1620,14 @@ export async function connectDocumentIframe(
     close: () => editor.close(),
     async executeOperation(action) {
       if (
-        (action.action === "paint" || action.action === "structure") &&
+        "expectedRevision" in action &&
         action.expectedRevision !== undefined &&
         action.expectedRevision !== editor.getRevision()
       )
         throw new Error("Stale revision");
+      if ("minimumRevision" in action && action.minimumRevision !== undefined &&
+          (editor.getRevision() ?? -1) < action.minimumRevision)
+        throw new Error("Minimum revision unavailable");
       const result = await editor.executeOperation(action);
       return {
         png: result.png,

@@ -8,7 +8,7 @@ const { randomBytes, createHash } = require("node:crypto");
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright-core");
 const { PNG } = require("pngjs");
-const { createDocumentBackend } = require("../dist");
+const { createDocumentBackend, BespritedMcpServer } = require("../dist");
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "document-test-"));
 const bin = process.env.BESPRITED_DIR;
@@ -583,7 +583,37 @@ async function test() {
           await decode();
         };
       });
-      await artist.executeOperation({ ...paint, expectedRevision: 0 });
+      // Change the document between panels using a separate editing peer.
+      // The read-only MCP client must reject the whole sheet.
+      let panels = 0;
+      const review = new BespritedMcpServer({ backend: {
+        async executeOperation(action) {
+          if (++panels === 2) {
+            assert.equal(action.expectedRevision, 0);
+            await artist.executeOperation({ ...paint, expectedRevision: 0 });
+          }
+          return guest.executeOperation(action);
+        },
+      } });
+      const rect = { x: 0, y: 0, width: 8, height: 8 };
+      const sheet = async args => (await review.handlePayload({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "besprited_capture_region", arguments: { rects: [rect, rect], ...args } },
+      })).result;
+      const stale = await sheet({});
+      assert.equal(stale.isError, true);
+      assert.match(stale.content[0].text, /Stale revision/);
+      assert.equal(stale.content.some(c => c.type === "image"), false);
+      const fresh = await sheet({ minimumRevision: 1 });
+      assert.equal(fresh.isError, false);
+      assert.equal(fresh.structuredContent.revision, 1);
+      assert.equal(fresh.structuredContent.panelCount, 2);
+      for (const action of ["list-layers", "capture", "save"]) {
+        await assert.rejects(artist.executeOperation({ action, expectedRevision: 0 }), /Stale revision/);
+        await assert.rejects(artist.executeOperation({ action, minimumRevision: 2 }), /Minimum revision/);
+        const result = await artist.executeOperation({ action, expectedRevision: 1 });
+        assert.equal(result.revision, 1);
+      }
       await spectator.waitForFunction(() => !!window.releaseDecode);
       assert.match(await spectator.locator("output").textContent(), /revision 0$/);
       await spectator.evaluate(() => window.releaseDecode());

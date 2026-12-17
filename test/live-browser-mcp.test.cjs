@@ -147,6 +147,22 @@ test(
       const pass1 = await callTool("besprited_paint", { previewId: preview.result.structuredContent.previewId });
       assert.equal(pass1.structured.verified, true);
       assert.equal(pass1.structured.revision, 1);
+      const rect = { x: 28, y: 28, width: 8, height: 8 };
+      for (const args of [rect, { rects: [rect, rect], layout: "separate" },
+                           { ...rect, variants: [{ onlyLayers: [0] }, {}] }]) {
+        const crop = await callTool("besprited_capture_region", { ...args, expectedRevision: 1 });
+        assert.equal(crop.structured.revision, 1);
+      }
+      for (const tool of ["capture_region", "capture", "save", "list_layers"]) {
+        for (const guard of [{ expectedRevision: 0 }, { minimumRevision: 2 }]) {
+          const rejected = await otherClient.handlePayload({
+            jsonrpc: "2.0", id: 2, method: "tools/call",
+            params: { name: "besprited_" + tool, arguments: guard },
+          });
+          assert.equal(rejected.result.isError, true);
+          assert.match(rejected.result.content[0].text, /revision/i);
+        }
+      }
       assert.ok(countColor(pass1.png, cyan) >= 64, "viewport shows 8x8 cyan block");
       const savedPass1 = readAsepriteFlattenedPng(outAse, tmp, "pass1");
       assert.equal(countColor(savedPass1, cyan), 64, "saved .aseprite contains exact 64 cyan pixels");

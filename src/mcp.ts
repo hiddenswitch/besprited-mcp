@@ -1,3 +1,4 @@
+import { DocumentPixelConflict } from "./browser";
 import { z } from "zod";
 import { PatchReviews, reviewOptions } from "./preview";
 import fs from "node:fs";
@@ -1969,8 +1970,12 @@ export class BespritedMcpServer {
         structuredContent: structured,
       };
     } catch (err) {
+      const conflict = err instanceof DocumentPixelConflict ? {
+        revision: err.revision, frame: err.frame, conflictRanges: err.conflictRanges,
+      } : undefined;
       return {
         isError: true,
+        ...(conflict ? { structuredContent: conflict } : {}),
         content: [
           {
             type: "text",

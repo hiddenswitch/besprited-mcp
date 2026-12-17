@@ -702,6 +702,23 @@ async function test() {
           catch (error) { if (error.message.includes("Conflict")) return; throw error; }
           throw Error("Overlapping undo was applied");
         });
+        const undoPeer = await createDocumentBackend({ ...endpoints[0], document: "menu" });
+        try {
+          const service = new BespritedMcpServer({ backend: undoPeer });
+          const { result } = await service.handlePayload({
+            jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "besprited_undo", arguments: {} },
+          });
+          assert.equal(result.isError, true);
+          assert.deepEqual(result.structuredContent, {
+            revision: overlapping.revision, frame: 0, conflictRanges: [[0, 5, 4, 1]],
+          });
+        } finally {
+          await undoPeer.close();
+        }
+        const conflicts = author.locator("aside details");
+        assert.match(await conflicts.locator("summary").innerText(), /1 conflicting pixel .*Frame 1 .*Revision /);
+        await conflicts.locator("summary").click();
+        await conflicts.getByText("Layer 0 · y 5 · x 4").waitFor({ timeout: 3000 });
         await author.getByRole("button", { name: "Recover undo on hidden layers" }).click();
         await author.waitForFunction(() => document.querySelector("aside").textContent.includes("Hidden recovery layers created"));
         const actual = await artist.executeOperation({ action: "capture" });
@@ -783,6 +800,48 @@ async function test() {
         const visible = [2, true, 2, 3, 4, 255];
         assert.deepEqual(replay, [visible, hidden, [1, true, 5, 6, 7, 255], hidden, visible]);
         console.log("Compact raster join retained recovery layer undo and redo");
+        const prior = await artist.executeOperation({ action: "capture" });
+        await author.evaluate(async () => {
+          const session = await sessions.get("menu").ready;
+          try {
+            await session.submit({ action: "paint", native: true, frame: 0, expectedRevision: 0,
+              pixels: [[0, 8, 7, 0xff332211], [0, 9, 7, 0xff665544]] });
+          } catch (err) {
+            if (/Stale revision/.test(err.message)) return;
+            throw err;
+          }
+          throw Error("Stale draft accepted");
+        });
+        await author.getByRole("button", { name: "Compare stroke" }).click();
+        await author.locator("#compare:modal").waitFor({ timeout: 5000 });
+        const panels = await author.locator("#compare canvas").evaluateAll(nodes =>
+          nodes.map(canvas => [...canvas.getContext("2d").getImageData(2, 2, 2, 1).data]));
+        assert.deepEqual(panels[1], [17,34,51,255,68,85,102,255]);
+        assert.notDeepEqual(panels[0], panels[1]);
+        assert.equal((await artist.getStatus()).revision, prior.revision);
+        // Another author commits while the comparison is still open.
+        const newer = await artist.executeOperation({
+          ...paint, pixels: [{ x: 12, y: 9, rgba: [53, 47, 68, 255] }],
+        });
+        await author.click("#keep");
+        await author.waitForFunction(() => ![...document.querySelectorAll("aside button")]
+          .find(b => b.textContent === "Compare stroke")?.disabled &&
+          document.querySelector("aside").textContent.includes("Stale revision"));
+        assert.equal((await artist.getStatus()).revision, newer.revision);
+        await author.getByRole("button", { name: "Compare stroke" }).click();
+        await author.locator("#compare:modal").waitFor({ timeout: 5000 });
+        await author.click("#keep");
+        await author.waitForFunction(() => document.querySelector("aside").textContent.includes("Stroke recovered"),
+          null, { timeout: 5000 });
+        const recovered = await artist.executeOperation({ action: "capture" });
+        assert.equal(recovered.revision, newer.revision + 1);
+        assert.equal(recovered.png, newer.png);
+        const raw = await artist.executeOperation({ action: "inspect-document",
+          query: { mode: "layer-raw", target: 2, x: 8, y: 7, width: 2, height: 1 } });
+        assert.equal(raw.data.visible, false);
+        assert.deepEqual([...Buffer.from(raw.rawBase64, "base64")], [17,34,51,255,68,85,102,255]);
+        assert.equal(await author.getByRole("button", { name: "Discard draft" }).count(), 0);
+        console.log("Recovered a rejected stroke on a hidden layer without changing the visible artwork");
       } finally {
         await author.close();
       }
@@ -884,12 +943,15 @@ async function test() {
     // A rejected optimistic stroke survives a new browser session on this profile.
     await workshop.evaluate(async () => {
       const session = await sessions.get("kitchen").ready;
+      const tree = (await session.submit({ action: "layers" })).data;
+      const layer = tree.layers.find(l => l.name === "Private smoke layer").index;
       try {
         await session.submit({
           action: "paint",
           frame: 0,
           native: true,
-          pixels: [[0, 1, 1, 1]],
+          pixels: [[layer, 1, 1, tree.indexed ? 1 : 0xff332211],
+                   [layer, 2, 1, tree.indexed ? tree.transparentIndex : 0]],
           expectedRevision: 0,
         });
       } catch (e) {
@@ -900,6 +962,15 @@ async function test() {
     });
     const discard = workshop.getByRole("button", { name: "Discard draft" });
     await discard.waitFor({ timeout: 5000 });
+    await workshop.getByRole("button", { name: "Compare stroke" }).click();
+    await workshop.locator("#compare:modal").waitFor({ timeout: 5000 });
+    const compared = await workshop.locator("#compare canvas").evaluateAll(nodes =>
+      nodes.map(canvas => [...canvas.getContext("2d").getImageData(1, 1, 2, 1).data]));
+    assert.deepEqual(compared[0], Array(8).fill(0));
+    assert.ok(compared[1][3] > 0);
+    assert.deepEqual(compared[1].slice(4), [0, 0, 0, 0]);
+    await workshop.click("#back");
+    await progress(1, 1);
     // Fill a phone-sized panel with the same row layout before reloading.
     await workshop.setViewportSize({ width: 375, height: 549 });
     await workshop.evaluate(() => {

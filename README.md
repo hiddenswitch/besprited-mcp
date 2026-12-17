@@ -130,6 +130,10 @@ const layers = await session.executeOperation({ action: "list-layers" });
 session.close();
 ```
 
+Shared pixel conflicts return `DocumentPixelConflict` with the current `revision`, zero-based `frame` and sorted `conflictRanges` as `[layer, y, x, length]` rows. The shared MCP backend returns the same fields in the tool error's structured content. A strict stale revision check precedes pixel conflict detection.
+
+For a native stroke received through `onDraft`, use `session.previewDraft(draft)` to obtain isolated before/after RGBA crops of the affected layers and their shared revision. On explicit approval call `session.recoverDraft(draft, preview.revision)` to create hidden copies. Only after success should the host invoke the draft discard callback. Keep the draft if the revision, generation or structure check fails. Preview is limited to four megapixels. Recovery uses the original operation ID for deduplication. Do not auto-retry rejected strokes.
+
 A shared pixel undo or redo blocked by another author raises `DocumentUndoConflict`. The workshop offers to place the requested inverse on hidden layers. Custom shared iframe hosts can offer the same choice after an explicit user action with `session.submit({ action: "recover", direction: "undo", expectedRevision: error.recoveryRevision })` for undo, or `direction: "redo"` for redo. Keep the original session and direction. A later edit invalidates the offer. The server uses the author's own journal, creates independent copies of the affected frame, and leaves the live composite unchanged. This is a new structural edit with its own undo and clears the author's redo stack. The stdio MCP tools continue to return conflicts without creating layers automatically.
 
 ### Copy a shared region

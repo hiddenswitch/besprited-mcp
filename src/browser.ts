@@ -750,15 +750,26 @@ export function connectPollingEditorSession<TRef extends { project: string }>(
 }
 
 export type DocumentPixel = [layer: number, x: number, y: number, color: number | { paletteIndex: number }];
-export class DocumentUndoConflict extends Error {
-  constructor(message: string, readonly recoveryRevision: number) {
+export type ConflictRange = [layer: number, y: number, x: number, length: number];
+
+export class DocumentPixelConflict extends Error {
+  constructor(message: string, readonly revision: number, readonly frame: number | undefined,
+              readonly conflictRanges: ConflictRange[]) {
     super(message);
+  }
+}
+
+export class DocumentUndoConflict extends DocumentPixelConflict {
+  constructor(message: string, readonly recoveryRevision: number, frame?: number, ranges: ConflictRange[] = []) {
+    super(message, recoveryRevision, frame, ranges);
   }
 }
 
 type ReadRevision = { expectedRevision?: number; minimumRevision?: number };
 
 export type DocumentIntent =
+  | { action: "recover-stroke"; draftBase: number; frame: number; pixels: DocumentPixel[];
+      native: true; expectedRevision: number }
   | { action: "recover"; direction: "undo" | "redo"; expectedRevision: number }
   | { action: "receipt"; op: string }
   | Extract<EditorAction, { action: "structure" }>
@@ -771,7 +782,7 @@ export type DocumentIntent =
       collapsed?: boolean;
       expectedRevision?: number;
     }
-  | ({ action: "layers" } & ReadRevision)
+  | ({ action: "layers"; draftBase?: number } & ReadRevision)
   | {
       action: "paint";
       frame: number;
@@ -1080,7 +1091,9 @@ export function openDocumentTransport(
             const p = pending.get(data.id);
             pending.delete(data.id);
             if (data.error && Number.isSafeInteger(data.recoveryRevision))
-              p?.reject(new DocumentUndoConflict(data.error, data.recoveryRevision));
+              p?.reject(new DocumentUndoConflict(data.error, data.recoveryRevision, data.frame, data.conflictRanges));
+            else if (data.error && Array.isArray(data.conflictRanges))
+              p?.reject(new DocumentPixelConflict(data.error, data.revision, data.frame, data.conflictRanges));
             else if (data.error) p?.reject(new Error(data.error));
             else p?.resolve(data);
           } else throw new Error("Unexpected document message");
@@ -1365,9 +1378,8 @@ export async function connectSharedIframe(
     }
   };
   let submitted = Promise.resolve();
-  function submit(intent: DocumentIntent) {
+  function enqueue(intent: DocumentIntent, id: string) {
     const base = revision;
-    const id = makeUuid();
     const draft =
       intent.action === "paint" ? { id, base, intent, generation: initial.generation } : undefined;
     const stored = draft && drafts ? drafts.put(draft).catch(unavailable) : undefined;
@@ -1397,6 +1409,7 @@ export async function connectSharedIframe(
     );
     return run;
   }
+  const submit = (intent: DocumentIntent) => enqueue(intent, makeUuid());
   const attach = () => connectBespritedIframe(iframe, {
     initial: bytes,
     onOpenFailed: (message) => stop(new Error(message)),
@@ -1448,6 +1461,63 @@ export async function connectSharedIframe(
   return {
     editor,
     canEdit: initial.rights.includes("edit"),
+    async previewDraft(draft: DocumentDraft) {
+      if (draft.generation !== initial.generation || !draft.intent.native)
+        throw new Error("Preview requires a native stroke from this document generation");
+      // Resolve native indices using current topology only if no structural
+      // change intervened. Pin both composites to the same committed image.
+      const tree = await transport.request({ action: "layers", draftBase: draft.base }, revision);
+      const expectedRevision = tree.revision;
+      const { frame, pixels } = draft.intent;
+      if (!pixels.length || pixels.length > 32768) throw new Error("Invalid draft size");
+      const layers = new Map<number, Record<string, number | number[]>[]>();
+      let x = Infinity, y = Infinity, right = 0, bottom = 0;
+      for (const [layer, px, py, color] of pixels) {
+        if (typeof color !== "number") throw new Error("Invalid native draft color");
+        x = Math.min(x, px);
+        y = Math.min(y, py);
+        right = Math.max(right, px);
+        bottom = Math.max(bottom, py);
+        const batch = layers.get(layer) ?? [];
+        batch.push(tree.data?.indexed ? { x: px, y: py, paletteIndex: color } :
+          { x: px, y: py, rgba: [color & 255, color >>> 8 & 255, color >>> 16 & 255, color >>> 24] });
+        layers.set(layer, batch);
+      }
+      x = Math.max(0, x - 2);
+      y = Math.max(0, y - 2);
+      const width = Math.min(Number(tree.data?.width), right + 3) - x;
+      const height = Math.min(Number(tree.data?.height), bottom + 3) - y;
+      if (width * height > 4194304) throw new Error("Draft preview exceeds four megapixels");
+      const onlyLayers = [...layers.keys()];
+      const query = { mode: "composite", x, y, width, height, frame, onlyLayers };
+      const read = async (patchBatches: unknown[]) => {
+        const result = await transport.request({
+          action: "inspect", expectedRevision, query: { ...query, patchBatches },
+        }, expectedRevision);
+        if (result.revision !== expectedRevision) throw new Error("Stale revision");
+        const bytes = atob(result.rawBase64 ?? "");
+        if (bytes.length !== width * height * 4) throw new Error("Incomplete draft preview");
+        const data = new Uint8ClampedArray(bytes.length);
+        for (let i = 0; i < bytes.length; i++) data[i] = bytes.charCodeAt(i);
+        return data;
+      };
+      const before = await read([]);
+      const after = await read([...layers].map(([layer, pixels]) => ({ layer, pixels })));
+      return { x, y, width, height, before, after, onlyLayers, frame, revision: expectedRevision };
+    },
+    async recoverDraft(draft: DocumentDraft, expectedRevision: number) {
+      if (draft.generation !== initial.generation || !draft.intent.native) {
+        const error = new Error("Recovery requires a native stroke from this document generation");
+        onError(error);
+        throw error;
+      }
+      // Reuse the original ID. A lost acknowledgment of either the original
+      // stroke or the recovery cannot cause a second edit on reconnect.
+      return enqueue({
+        action: "recover-stroke", draftBase: draft.base, expectedRevision,
+        frame: draft.intent.frame, native: true, pixels: draft.intent.pixels,
+      }, draft.id);
+    },
     canSave: initial.rights.includes("export"),
     executeOperation: networkOperations(endpoint, initial.meta, submit),
     submit,

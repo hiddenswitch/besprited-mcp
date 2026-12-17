@@ -817,3 +817,66 @@ test("checkpoint comparison tolerates only compression changes, including invisi
   assert.ok(!sameCheckpoint(a,b));
   assert.ok(!sameCheckpoint(a,b.subarray(0,149)));
 });
+
+test("checkpoint publication rechecks the mount and serializes replacements", async () => {
+  const { CheckpointWriter } = require("../dist/checkpoint-writer");
+  const writer = new CheckpointWriter();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-queue-"));
+  const dest = path.join(dir, "test.aseprite");
+  try {
+    fs.writeFileSync(dest, "original");
+    let current = true;
+    const stale = writer.publish(dest, Buffer.from("old mount"), () => {
+      if (current) queueMicrotask(() => { current = false; });
+      return current;
+    }, () => assert.fail("A retired mount published a checkpoint"));
+    assert.equal(await stale, false);
+    assert.equal(fs.readFileSync(dest, "utf8"), "original");
+    const order = [];
+    const save = text => writer.publish(dest, Buffer.from(text), () => true, () => {
+      order.push(fs.readFileSync(dest, "utf8"));
+    });
+    const first = save("first");
+    const failed = assert.rejects(writer.publish(dir, Buffer.from("bad"), () => true, assert.fail));
+    const second = save("second");
+    await writer.drain();
+    assert.deepEqual(order, ["first", "second"]);
+    assert.deepEqual(await Promise.all([first, failed, second]), [true, undefined, true]);
+    assert.deepEqual(fs.readdirSync(dir), ["test.aseprite"]);
+  } finally {
+    await writer.drain();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a pending checkpoint rename holds the mount barrier without blocking timers", async t => {
+  const { CheckpointWriter } = require("../dist/checkpoint-writer");
+  const writer = new CheckpointWriter();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-barrier-"));
+  const dest = path.join(dir, "test.aseprite");
+  const rename = fs.promises.rename;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const events = [];
+  t.mock.method(fs.promises, "rename", async (from, to) => {
+    events.push("rename");
+    await gate;
+    return rename(from, to);
+  });
+  try {
+    const first = writer.publish(dest, Buffer.from("first"), () => true, () => events.push("first"));
+    const barrier = writer.drain().then(() => events.push("drained"));
+    const second = writer.publish(dest, Buffer.from("second"), () => true, () => events.push("second"));
+    for (let i = 0; !events.length && i < 200; i++) await new Promise(r => setTimeout(r, 5));
+    assert.deepEqual(events, ["rename"]);
+    assert.equal(fs.existsSync(dest), false);
+    release();
+    await Promise.all([first, second, barrier]);
+    assert.deepEqual(events, ["rename", "first", "rename", "second", "drained"]);
+    assert.equal(fs.readFileSync(dest, "utf8"), "second");
+  } finally {
+    release();
+    await writer.drain();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

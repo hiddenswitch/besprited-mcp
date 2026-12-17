@@ -1,3 +1,4 @@
+import { CheckpointWriter } from "./checkpoint-writer";
 import { PatchReviews } from "./preview";
 import { hostPayload, runHostOperation } from "./paint-transport";
 import { sameCheckpoint } from "./checkpoint-content";
@@ -151,6 +152,7 @@ export async function launchBespritedPlaywrightHost(
   let mountId = "";
   let paintV4 = false;
   let gzipPaint = false;
+  const checkpoints = new CheckpointWriter();
   let previousCheckpoint: Buffer | undefined;
 
   const hostHtml = `<!doctype html>
@@ -302,16 +304,20 @@ export async function launchBespritedPlaywrightHost(
           return;
         }
         const dest = kind === "save-copy" ? currentCopyOutputPath : currentOutputPath;
-        try {
-          atomicWriteFileSync(dest, bytes);
-          if (!previousCheckpoint || !sameCheckpoint(previousCheckpoint, bytes)) revision += 1;
-          previousCheckpoint = bytes;
-          lastSaveKind = kind;
-          lastSavedPath = dest;
-          res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ revision }));
-        } catch {
-          res.writeHead(500).end();
-        }
+        void checkpoints.publish(
+          dest,
+          bytes,
+          () => key === mountKey && (!conversionRequired || kind === "save-copy"),
+          () => {
+            if (!previousCheckpoint || !sameCheckpoint(previousCheckpoint, bytes)) revision += 1;
+            previousCheckpoint = bytes;
+            lastSaveKind = kind;
+            lastSavedPath = dest;
+            res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ revision }));
+          }
+        ).then((published) => {
+          if (!published) res.writeHead(409).end();
+        }).catch(() => res.writeHead(500).end());
       });
       return;
     }
@@ -419,6 +425,7 @@ export async function launchBespritedPlaywrightHost(
       outputPath?: string,
       copyOutputPath?: string
     ): Promise<BespritedHostStatus> => {
+      await checkpoints.drain();
       const resolvedInput = path.resolve(filePath);
       const bytes = fs.readFileSync(resolvedInput);
       if (bytes.byteLength < 128 || bytes.readUInt16LE(4) !== 0xa5e0) {
@@ -585,6 +592,9 @@ export async function launchBespritedPlaywrightHost(
     ) => {
       const validated = parseEditorAction(action);
       const task = opQueue.then(async () => {
+        // A manual save can arrive independently of the MCP operation queue.
+        // Observe its revision before evaluating a preview or guarded edit.
+        await checkpoints.drain();
         if (validated.action === "paint" && validated.expectedMount !== undefined && validated.expectedMount !== mountId)
           throw new Error("Stale preview for a different document mount.");
         if (
@@ -739,6 +749,7 @@ export async function launchBespritedPlaywrightHost(
           await browser.close().catch(() => undefined);
         }
         await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+        await checkpoints.drain();
       },
       getPage: () => page,
     };

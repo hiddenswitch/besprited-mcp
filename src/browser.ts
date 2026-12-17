@@ -91,6 +91,12 @@ interface IframeLike {
 }
 
 export async function arrayBufferToPngBase64(bytes: ArrayBuffer): Promise<string> {
+  // Small viewport captures can skip the Blob copy and FileReader task.
+  // Keep larger images asynchronous in browsers.
+  if (bytes.byteLength <= 256 * 1024) {
+    const view = new Uint8Array(bytes) as Uint8Array & { toBase64?: () => string };
+    if (view.toBase64) return view.toBase64();
+  }
   if (typeof FileReader !== "undefined" && typeof Blob !== "undefined") {
     return new Promise<string>((resolve, reject) => {
       const reader = new FileReader();

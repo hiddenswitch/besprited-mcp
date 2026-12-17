@@ -9,6 +9,28 @@ const { MessageChannel } = require("node:worker_threads");
 
 const pkg = require("../dist/index.js");
 
+test("capture encoding preserves bytes with and without native base64", async () => {
+  const { arrayBufferToPngBase64 } = require("../dist/browser.js");
+  let calls = 0;
+  class NativeBytes extends Uint8Array {
+    toBase64() {
+      calls++;
+      return Buffer.from(this).toString("base64");
+    }
+  }
+  for (const type of [NativeBytes, class extends Uint8Array { toBase64 = undefined; }]) {
+    const encode = require("node:vm").runInNewContext("(" + arrayBufferToPngBase64 + ")", {
+      Uint8Array: type, Buffer,
+    });
+    for (const size of [0, 1, 2, 3, 84043, 262144, 262145]) {
+      const input = crypto.randomBytes(size);
+      const data = Uint8Array.from(input).buffer;
+      assert.equal(await encode(data), input.toString("base64"));
+    }
+  }
+  assert.equal(calls, 6);
+});
+
 test("standalone host carries validated V4 colors and supports older editors", () => {
   const { hostPayload } = require("../dist/paint-transport.js");
   const action = pkg.parseEditorAction({

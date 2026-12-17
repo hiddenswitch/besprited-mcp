@@ -860,6 +860,7 @@ async function test() {
         cycles: 0,
         rev: revision,
         reconnects: 0,
+        largeEdits: 0,
         save: [],
         apply: [],
         capture: [],
@@ -890,13 +891,20 @@ async function test() {
             await pages[1].evaluate(() => lastSocket.close());
             metrics.reconnects++;
           }
+          // Cross the binary commit threshold during each verified resume.
+          const large = n % 10 === 0;
+          const x = large ? 0 : 32 + (n % 32);
+          const width = large ? 128 : 1;
+          const height = large ? 16 : 1;
           const at = performance.now();
           const color = [n % 255, 128, 255, 255];
           const patch = {
             action: "paint",
             frame: 0,
             layer: 0,
-            pixels: [{ x: 32 + (n % 32), y: 80, rgba: color }],
+            pixels: Array.from({ length: width * height }, (_, i) => ({
+              x: x + (i % width), y: 80 + Math.floor(i / width), rgba: color,
+            })),
           };
           const [receipt] = await Promise.all([
             measure("edits", () => backend.executeOperation(patch)),
@@ -906,15 +914,17 @@ async function test() {
           await check(revision);
           metrics.apply.push(performance.now() - at);
           for (const peer of pages) {
-            const bytes = await peer.evaluate(async (x) => {
+            await peer.evaluate(async ({ x, width, height, color }) => {
               const result = await session.editor.executeOperation({
                 action: "inspect-document",
-                query: { mode: "composite", x, y: 80, width: 1, height: 1 },
+                query: { mode: "composite", x, y: 80, width, height },
               });
-              return [...new Uint8Array(result.rawBytes)];
-            }, patch.pixels[0].x);
-            assert.deepEqual(bytes, color);
+              const bytes = new Uint8Array(result.rawBytes);
+              if (bytes.length !== width * height * 4 || bytes.some((v, i) => v !== color[i % 4]))
+                throw Error("Shared paint did not converge across the entire patch");
+            }, { x, width, height, color });
           }
+          if (large) metrics.largeEdits++;
           if (performance.now() >= nextSave) {
             const result = await measure("save", () =>
               Promise.all([

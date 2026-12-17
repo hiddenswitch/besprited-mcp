@@ -466,6 +466,73 @@ test("inspection helpers perform 8x nearest-neighbor scaling, zoom bounding/tili
   assert.deepEqual(fillAudit.enclosedHoles[0].samplePoint, { x: 3, y: 3 });
 });
 
+test("Verified commits transfer once, retry as text and support old iframes", { timeout: 5000 }, async () => {
+  const source = fs.readFileSync(require.resolve("../dist/browser"), "utf8");
+  const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+  const body = "V2 0 1\n0 4096\n\n" + "1 2 3\n".repeat(4096);
+  for (const binaryCommits of [true, false]) {
+    const sent = [], errors = [], exports = {};
+    const checkpoint = Buffer.alloc(128);
+    const chain = digest(checkpoint);
+    let socket;
+    class Socket {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { socket = this; queueMicrotask(() => this.onopen()); }
+      close() { this.readyState = 3; this.onclose({ code: 1000 }); }
+      send() {
+        const header = Buffer.from(JSON.stringify({
+          type: "joined", generation: "test", snapshotRevision: 0, revision: 0,
+          chain, head: chain, snapshotHash: chain, rights: ["read"], changes: [],
+        }));
+        const data = new Uint8Array(4 + header.length + checkpoint.length);
+        new DataView(data.buffer).setUint32(0, header.length);
+        data.set(header, 4);
+        this.onmessage({ data: data.buffer });
+      }
+    }
+    require("node:vm").runInNewContext(source, {
+      exports, URL, ArrayBuffer, TextDecoder, TextEncoder, WebSocket: Socket,
+      MessageChannel, crypto: crypto.webcrypto, setTimeout, clearTimeout,
+    });
+    const iframe = { contentWindow: {
+      postMessage(_, origin, [port]) {
+        port.onmessage = ({ data }) => {
+          if (data.type !== "editor-operation") return;
+          if (data.action === "apply-commit") {
+            sent.push(data.body);
+            if (sent.length === 1)
+              return port.postMessage({ type: "operation-failed", id: data.id, message: "Document busy" });
+          }
+          port.postMessage({ type: "operation-result", id: data.id, data: {} });
+        };
+        port.postMessage({ type: "ready", documentProtocol: 1, binaryCommits });
+      },
+    } };
+    const session = await exports.connectSharedIframe(
+      iframe, { url: "ws://localhost/", document: "a", token: "key" }, e => errors.push(e.message),
+    );
+    try {
+      const commit = { type: "commit", revision: 1, body, chain: digest(chain + "\n" + body) };
+      socket.onmessage({ data: JSON.stringify(commit) });
+      for (let i = 0; i < 100 && session.editor.getRevision() !== 1; ++i)
+        await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(session.editor.getRevision(), 1);
+      assert.deepEqual(errors, []);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[0], binaryCommits ? new TextEncoder().encode(body) : body);
+      assert.equal(sent[1], body);
+      socket.onmessage({ data: JSON.stringify({ ...commit, revision: 2 }) });
+      for (let i = 0; i < 100 && !errors.length; ++i)
+        await new Promise(resolve => setTimeout(resolve, 5));
+      assert.deepEqual(errors, ["Document digest mismatch"]);
+      assert.equal(sent.length, 2);
+    } finally {
+      session.close();
+    }
+  }
+});
+
 test("Document worker transfers checkpoints and disconnects a stalled consumer", () => {
   const messages = [];
   const self = { postMessage(data, transfer) { messages.push({ data, transfer }); } };

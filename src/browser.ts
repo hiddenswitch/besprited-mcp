@@ -211,6 +211,10 @@ async function dispatchCtrlShortcut(
   pump();
 }
 
+// Only locally verified bytes may substitute for a commit body.
+const verifiedBytes = Symbol("verifiedBytes");
+type VerifiedPayload = { [verifiedBytes]?: Uint8Array<ArrayBuffer> };
+
 export function connectBespritedIframe(
   iframe: HTMLIFrameElement,
   options: ConnectBespritedIframeOptions
@@ -226,6 +230,7 @@ export function connectBespritedIframe(
   let conversionRequired = false;
   let closed = false;
   let isReady = false;
+  let binaryCommits = false;
   let resolveReady!: () => void;
   let rejectReady!: (err: Error) => void;
   const readyPromise = new Promise<void>((res, rej) => {
@@ -264,6 +269,7 @@ export function connectBespritedIframe(
         rejectReady(new Error("This editor bundle does not support shared documents"));
         return;
       }
+      binaryCommits = !!options.onDocumentIntent && data.binaryCommits === true;
       const bytes = options.initial.slice(0);
       port.postMessage({ type: "open", bytes, ...(options.onDocumentIntent ? { shared: true } : {}) }, [bytes]);
       isReady = true;
@@ -417,7 +423,7 @@ export function connectBespritedIframe(
 
   targetIframe.contentWindow?.postMessage({ type: "besprited:connect" }, origin, [channel.port2]);
 
-  const sendRawPortOperation = (command: EditorCommand): Promise<BespritedOperationFrame> =>
+  const sendRawPortOperation = (command: EditorCommand & VerifiedPayload): Promise<BespritedOperationFrame> =>
     new Promise<BespritedOperationFrame>((resolve, reject) => {
       if (closed) {
         reject(new Error("Besprited connection is closed."));
@@ -430,7 +436,12 @@ export function connectBespritedIframe(
         }
       }, operationTimeoutMs);
       pendingOps.set(command.id, { resolve, reject, timer });
-      port.postMessage({ ...command, type: "editor-operation" });
+      // A busy editor may require a retry after transfer detached the buffer.
+      // The original string remains available for that and older bundles.
+      const bytes = binaryCommits && command[verifiedBytes];
+      if (bytes && bytes.byteLength)
+        port.postMessage({ ...command, body: bytes, type: "editor-operation" }, [bytes.buffer]);
+      else port.postMessage({ ...command, type: "editor-operation" });
     });
 
   const waitForNextSave = (timeoutMs: number): Promise<void> =>
@@ -752,7 +763,7 @@ export interface DocumentEndpoint {
   onDraft?: (draft: DocumentDraft, discard: () => Promise<void>) => void;
   onConnection?: (state: "online" | "offline", terminal?: boolean) => void;
 }
-interface DocumentCommit {
+interface DocumentCommit extends VerifiedPayload {
   chain: string;
   revision: number;
   op: string;
@@ -943,8 +954,13 @@ export function openDocumentTransport(
   }
   async function change(event: DocumentCommit, notify = true) {
     if (event.revision !== cursor + 1) throw new Error("Non-contiguous document changes");
-    const expected = await hash(new TextEncoder().encode(chain + "\n" + event.body));
+    const encoded = new TextEncoder().encode(chain + "\n" + event.body);
+    const expected = await hash(encoded);
     if (expected !== event.chain) throw new Error("Document digest mismatch");
+    // Reuse the UTF-8 suffix of the digest input for large live updates.
+    // Avoid retaining a second copy of the whole history on initial join.
+    if (notify && !headless && event.body.length >= 16384 && /^[a-f0-9]{64}$/.test(chain))
+      event[verifiedBytes] = encoded.subarray(chain.length + 1);
     chain = expected;
     cursor = event.revision;
     if (notify) await onChange(event);
@@ -1211,6 +1227,7 @@ export async function connectSharedIframe(
     await withActiveDocument(editor, {
       action: "apply-commit",
       body: change.body,
+      [verifiedBytes]: change[verifiedBytes],
     } as unknown as EditorCommand);
     editor.setRevision((revision = change.revision));
   };

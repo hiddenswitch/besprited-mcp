@@ -528,6 +528,7 @@ export function connectBespritedIframe(
     close() {
       if (closed) return;
       closed = true;
+      if (!isReady) rejectReady(new Error("Besprited editor closed."));
       for (const [, entry] of pendingOps) {
         clearTimeout(entry.timer);
         entry.reject(new Error("Besprited editor closed."));
@@ -1203,6 +1204,33 @@ async function withActiveDocument(
   }
 }
 
+class ReplicaStartupTimeout extends Error {}
+
+async function duringStartup<T>(work: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ReplicaStartupTimeout("Editor startup timed out.")), 30_000);
+  });
+  try {
+    return await Promise.race([work(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function reloadReplica(iframe: HTMLIFrameElement) {
+  const loaded = new AbortController();
+  try {
+    await duringStartup(() => new Promise<void>((resolve, reject) => {
+      iframe.addEventListener("load", () => resolve(), { signal: loaded.signal });
+      iframe.addEventListener("error", () => reject(new Error("Editor reload failed.")), { signal: loaded.signal });
+      iframe.contentWindow!.location.reload();
+    }));
+  } finally {
+    loaded.abort();
+  }
+}
+
 // One subscription per iframe. The bridge serializes commits on the editor event queue.
 export async function connectSharedIframe(
   iframe: HTMLIFrameElement,
@@ -1213,12 +1241,14 @@ export async function connectSharedIframe(
   let closed = false;
   let queue = Promise.resolve();
   let editor: BespritedIframeConnection;
+  let startupError: Error | undefined;
   const stop = (err: Error) => {
     if (closed) return;
     closed = true;
     transport.close();
     iframe.inert = true;
-    onError(err);
+    if (opened) onError(err);
+    else startupError = err;
   };
   const applyOne = async (change: DocumentCommit) => {
     if (closed) return;
@@ -1315,7 +1345,7 @@ export async function connectSharedIframe(
     );
     return run;
   }
-  editor = connectBespritedIframe(iframe, {
+  const attach = () => connectBespritedIframe(iframe, {
     initial: bytes,
     onOpenFailed: (message) => stop(new Error(message)),
     onDocumentIntent: (intent) => {
@@ -1324,10 +1354,24 @@ export async function connectSharedIframe(
       else void submit(intent);
     },
   });
+  editor = attach();
   try {
     queue = queue
       .then(async () => {
-        await withActiveDocument(editor, { action: "list-layers" });
+        // No edits have been enabled or replayed. Keep the verified
+        // checkpoint and subscription while replacing one stalled iframe.
+        const probe = () => duringStartup(() => withActiveDocument(editor, { action: "list-layers" }));
+        try {
+          await probe();
+        } catch (error) {
+          if (!(error instanceof ReplicaStartupTimeout) || closed || !iframe.isConnected || !iframe.contentWindow)
+            throw error;
+          editor.close();
+          await reloadReplica(iframe);
+          if (closed) return;
+          editor = attach();
+          await probe();
+        }
         for (const change of initial.changes) {
           if (closed) return;
           await applyOne(change);
@@ -1336,10 +1380,9 @@ export async function connectSharedIframe(
       })
       .catch(stop);
     await restoreDrafts();
-    await editor.waitUntilReady();
     await queue;
+    if (closed) throw startupError ?? new Error("Failed to synchronize");
     editor.setRevision(revision);
-    if (closed) throw new Error("Failed to synchronize");
     opened = true;
     iframe.inert = !online;
   } catch (e) {

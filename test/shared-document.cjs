@@ -527,6 +527,68 @@ async function test() {
       assert.match(await spectator.locator("output").textContent(), /revision 0$/);
       await spectator.evaluate(() => window.releaseDecode());
       await verifyViewer(1);
+      if (process.env.SHARED_STARTUP_RETRY) {
+        // Lose the first response on one peer and both responses on another.
+        // An edit arriving during the wait must survive the iframe reload.
+        const recovering = await (peerBrowser ?? browser).newPage();
+        const stalled = await browser.newPage();
+        try {
+          await Promise.all([recovering, stalled].map(async (page, index) => {
+            await page.addInitScript((limit) => {
+              if (window === top) {
+                window.probes = 0;
+                window.drops = 0;
+                return;
+              }
+              const post = MessagePort.prototype.postMessage;
+              MessagePort.prototype.postMessage = function (data, ...rest) {
+                if (data?.type === "ready") parent.probes++;
+                if (data?.type === "operation-result" && parent.drops < limit) {
+                  parent.drops++;
+                  return;
+                }
+                return post.call(this, data, ...rest);
+              };
+            }, index + 1);
+            await page.goto(appOrigin + "/#edit=menu");
+            await page.fill("#key", endpoints[index].token);
+            await page.click("#login button");
+            await page.waitForFunction(() => window.drops === 1);
+            assert.ok(await page.locator("#save").isDisabled());
+          }));
+          await artist.executeOperation({
+            action: "paint", frame: 0, layer: 0, expectedRevision: 1,
+            pixels: [{ x: 5, y: 5, rgba: [19, 21, 23, 255] }],
+          });
+          await recovering.waitForFunction(() => !document.querySelector("#save").disabled,
+            null, { timeout: 50000 });
+          const result = await recovering.evaluate(async () => {
+            const s = await sessions.get("menu").ready;
+            const pixel = await s.editor.executeOperation({
+              action: "inspect-document",
+              query: { mode: "composite", x: 4, y: 5, width: 2, height: 1 },
+            });
+            return [window.probes, window.drops, s.editor.getRevision(), ...new Uint8Array(pixel.rawBytes)];
+          });
+          assert.deepEqual(result, [2, 1, 2, 2, 3, 4, 255, 19, 21, 23, 255]);
+          assert.equal(await recovering.locator("aside").textContent(), "");
+          await stalled.waitForFunction(() => document.querySelector("output").textContent.includes("retry"),
+            null, { timeout: 50000 });
+          assert.deepEqual(await stalled.evaluate(() => [window.probes, window.drops]), [2, 2]);
+          assert.equal(await stalled.locator("iframe").count(), 0);
+          assert.equal(await stalled.locator("aside div").count(), 1);
+          assert.ok(await stalled.locator("#save").isDisabled());
+          await stalled.click("[data-doc=menu]");
+          await stalled.waitForFunction(() => !document.querySelector("#save").disabled);
+          assert.equal(await stalled.evaluate(async () => (await sessions.get("menu").ready).editor.getRevision()), 2);
+          assert.ok(await stalled.locator("#login").isHidden());
+          assert.ok(await stalled.locator("aside").isHidden());
+          console.log("Startup retry recovered queued edits and stopped after a second timeout");
+        } finally {
+          await recovering.close();
+          await stalled.close();
+        }
+      }
     } finally {
       await spectator.close();
       await artist.close();

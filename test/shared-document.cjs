@@ -1571,6 +1571,7 @@ async function test() {
         rev: revision,
         reconnects: 0,
         largeEdits: 0,
+        projectSaves: [],
         save: [],
         apply: [],
         capture: [],
@@ -1590,6 +1591,42 @@ async function test() {
         ),
       );
       try {
+        // Give both real copies independent work before every save barrier.
+        // MCP paint saves implicitly, so use the browser gesture path here.
+        const projects = ["kitchen", "components"];
+        for (const name of projects) {
+          await workshop.click("[data-doc=" + name + "]");
+          await workshop.waitForFunction(id => sessions.get(id)?.opened, name);
+        }
+        const targets = await workshop.evaluate(async names => Promise.all(names.map(async name => {
+          const session = sessions.get(name).session;
+          const title = "Soak " + crypto.randomUUID();
+          await session.submit({ action: "structure", kind: "add-layer", name: title,
+            expectedRevision: session.editor.getRevision() });
+          const { data } = await session.submit({ action: "layers" });
+          const layer = data.layers.find(l => l.name === title).index;
+          const colors = data.indexed ? [1, 2, 3, 4].filter(c => c !== data.transparentIndex) :
+            [0xff302010, 0xff604050, 0xff705060];
+          return { name, title, layer, colors };
+        })), projects);
+        const verify = path.join(root, "verify-saves.lua");
+        fs.writeFileSync(verify, `
+          for _,key in ipairs({"kitchen","components"}) do
+            local sprite = app.open(app.params[key])
+            assert(sprite)
+            local found = false
+            for _,layer in ipairs(sprite.layers) do
+              if layer.name == app.params[key.."Layer"] then
+                local cel = layer:cel(1)
+                local pixel = cel.image:getPixel(1-cel.position.x, 1-cel.position.y)
+                assert(pixel == tonumber(app.params[key.."Pixel"]))
+                found = true
+              end
+            end
+            assert(found)
+          end
+          print("Verified both project files")
+        `);
         while (performance.now() < deadline) {
           const n = metrics.cycles;
           const tab = n % 2 ? "components" : "kitchen";
@@ -1636,6 +1673,24 @@ async function test() {
           }
           if (large) metrics.largeEdits++;
           if (performance.now() >= nextSave) {
+            const round = metrics.projectSaves.length;
+            const expected = await workshop.evaluate(async ({ targets, round }) =>
+              Promise.all(targets.map(async ({ name, layer, colors }, i) => {
+                const session = sessions.get(name).session;
+                const base = session.editor.getRevision();
+                const paint = color => session.submit({
+                  action: "paint", native: true, frame: 0, pixels: [[layer, 1, 1, color]],
+                });
+                const pixel = colors[(round + i) % 2];
+                const [, last] = await Promise.all([paint(colors[2]), paint(pixel)]);
+                if (last.revision !== base + 2) throw Error("Queued project strokes did not commit in order");
+                return { revision: last.revision, pixel };
+              })), { targets, round });
+            const states = await Promise.all(indexed.map(agent => agent.getStatus()));
+            for (const [i, state] of states.entries()) {
+              assert.equal(state.revision, expected[i].revision);
+              assert.ok(state.saved < state.revision);
+            }
             const result = await measure("save", () =>
               Promise.all([
                 backend.executeOperation({ action: "save" }),
@@ -1644,6 +1699,17 @@ async function test() {
             );
             assert.equal(result[0].data.saved, revision);
             assert.ok(metrics.save.at(-1) < 4000);
+            const args = ["-b"];
+            for (const [i, { name, title }] of targets.entries()) {
+              assert.equal(result[i + 1].data.saved, expected[i].revision);
+              args.push("--script-param", name + "=" + [kitchen, components][i],
+                "--script-param", name + "Layer=" + title,
+                "--script-param", name + "Pixel=" + expected[i].pixel);
+            }
+            const checkFiles = execFileSync(process.env.ASEPRITE || "aseprite",
+              [...args, "--script", verify], { encoding: "utf8", timeout: 10000 });
+            assert.match(checkFiles, /Verified both project files/);
+            metrics.projectSaves.push(expected);
             nextSave += 30000;
           }
           metrics.rev = revision;

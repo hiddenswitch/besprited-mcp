@@ -1,3 +1,4 @@
+import { PatchReviews } from "./preview";
 import { sameCheckpoint } from "./checkpoint-content";
 import fs from "node:fs";
 import { createCheckpointUploader } from "./checkpoint";
@@ -644,6 +645,10 @@ export async function launchBespritedPlaywrightHost(
       fs.mkdirSync(path.dirname(resolvedSocket), { recursive: true });
       fs.rmSync(resolvedSocket, { force: true });
 
+      const reviews = new PatchReviews({
+        getStatus: () => ({ ...getStatus() }),
+        executeOperation: action => executeOperationWithSource(action, "socket"),
+      });
       socketServer = net.createServer((conn) => {
         let buf = "";
         conn.on("error", () => undefined);
@@ -656,6 +661,14 @@ export async function launchBespritedPlaywrightHost(
           void (async () => {
             try {
               const req = JSON.parse(line) as Record<string, unknown>;
+              if (req.action === "patch-review") {
+                if (req.method !== "preview" && req.method !== "apply") throw Error("Unknown review operation.");
+                if (!req.args || typeof req.args !== "object" || Array.isArray(req.args))
+                  throw Error("Expected patch arguments.");
+                const result = await reviews[req.method](req.args as Record<string, unknown>);
+                conn.end(JSON.stringify(result) + "\n");
+                return;
+              }
               if (req.action === "status") {
                 conn.end(JSON.stringify({ status: getStatus() }) + "\n");
                 return;

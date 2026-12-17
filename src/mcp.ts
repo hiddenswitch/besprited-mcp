@@ -66,7 +66,10 @@ export interface BespritedOperationExecutionResult {
   filePath?: string;
 }
 
+type ReviewOperations = Pick<PatchReviews, "preview" | "apply">;
+
 export interface BespritedMcpBackend {
+  reviews?: ReviewOperations;
   executeOperation(action: EditorAction): Promise<BespritedOperationExecutionResult>;
   openFile?(
     filePath: string,
@@ -800,14 +803,14 @@ const TOOL_DESCRIPTORS = [
 
 export class BespritedMcpServer {
   private readonly backend: BespritedMcpBackend;
-  private readonly reviews: PatchReviews;
+  private readonly reviews: ReviewOperations;
   private readonly name: string;
   private readonly version: string;
   private readonly captureMirrorPath?: string;
 
   constructor(options: BespritedMcpServerOptions) {
     this.backend = options.backend;
-    this.reviews = new PatchReviews(this.backend);
+    this.reviews = this.backend.reviews ?? new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
     this.version = options.version ?? "0.1.0";
     this.captureMirrorPath = options.captureMirrorPath;
@@ -1973,7 +1976,23 @@ export function createSocketMcpBackend(
   options?: { captureMirrorPath?: string; timeoutMs?: number }
 ): BespritedMcpBackend {
   const timeoutMs = options?.timeoutMs ?? 30_000;
+  // Keep reviewed patches in the daemon so a short-lived stdio client
+  // can hand off the ID to the next client on the same private socket.
+  function review<K extends keyof ReviewOperations>(method: K, args: Record<string, unknown>) {
+    return callBespritedUnixSocket(
+      socketPath, { action: "patch-review", method, args }, timeoutMs
+    ) as ReturnType<ReviewOperations[K]>;
+  }
   return {
+    reviews: {
+      preview: args => review("preview", args),
+      async apply(args) {
+        const applied = await review("apply", args);
+        if (options?.captureMirrorPath && applied.result.png)
+          atomicMirrorWrite(options.captureMirrorPath, applied.result.png);
+        return applied;
+      },
+    },
     async executeOperation(action: EditorAction): Promise<BespritedOperationExecutionResult> {
       const res = await callBespritedUnixSocket(
         socketPath,

@@ -138,7 +138,14 @@ test(
         y: 28 + Math.floor(k / 8),
         rgba: cyan,
       }));
-      const pass1 = await callTool("besprited_paint", { frame: 0, layer: 0, pixels: cyanPixels });
+      const otherClient = new pkg.BespritedMcpServer({ backend: pkg.createSocketMcpBackend(socketPath) });
+      const preview = await otherClient.handlePayload({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "besprited_preview_patch", arguments: { frame: 0, layer: 0, pixels: cyanPixels } },
+      });
+      assert.equal(preview.result.isError, false);
+      const pass1 = await callTool("besprited_paint", { previewId: preview.result.structuredContent.previewId });
+      assert.equal(pass1.structured.verified, true);
       assert.equal(pass1.structured.revision, 1);
       assert.ok(countColor(pass1.png, cyan) >= 64, "viewport shows 8x8 cyan block");
       const savedPass1 = readAsepriteFlattenedPng(outAse, tmp, "pass1");

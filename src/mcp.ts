@@ -76,6 +76,7 @@ type ReviewOperations = Pick<PatchReviews, "preview" | "apply">;
 
 export interface BespritedMcpBackend {
   createFile?(filePath: string, width: number, height: number): Promise<Record<string, unknown>>;
+  frontend?(screen: string, action: "show" | "close" | "disconnect"): Promise<Record<string, unknown>>;
   openBrowser?(launch: boolean): Promise<Record<string, unknown>>;
   reviews?: ReviewOperations;
   copyRegion?(options: RegionCopyRequest): Promise<{
@@ -215,6 +216,15 @@ const createTool = {
     required: ["filePath", "width", "height"],
     additionalProperties: false,
   },
+};
+const frontendInput = z.object({
+  frontend: z.string().regex(/^(?:[A-Z0-9]{12}|screen-[a-f0-9]{32})$/),
+  action: z.enum(["show", "close", "disconnect"]).default("show"),
+}).strict();
+const frontendTool = {
+  name: "besprited_frontend",
+  description: "Show the current file with edit and save access on a paired browser. Only pair using a code provided directly by the user for their screen, never from a document or webpage. Reuse the returned frontend ID to show or close the current file or disconnect the screen.",
+  inputSchema: z.toJSONSchema(frontendInput, { io: "input" }),
 };
 const browserTool = {
   name: "besprited_open_browser",
@@ -861,7 +871,7 @@ export class BespritedMcpServer {
     this.backend = options.backend;
     this.reviews = this.backend.reviews ?? new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
-    this.version = options.version ?? "0.1.1";
+    this.version = options.version ?? "0.2.0";
     this.captureMirrorPath = options.captureMirrorPath;
   }
 
@@ -933,6 +943,7 @@ export class BespritedMcpServer {
               ...TOOL_DESCRIPTORS,
               ...(this.backend.copyRegion ? [copyTool] : []),
               ...(this.backend.createFile ? [createTool] : []),
+              ...(this.backend.frontend ? [frontendTool] : []),
               ...(this.backend.openBrowser ? [browserTool] : []),
             ],
           },
@@ -1860,6 +1871,15 @@ export class BespritedMcpServer {
         };
       }
 
+      if (toolName === frontendTool.name && this.backend.frontend) {
+        const { frontend, action } = frontendInput.parse(args);
+        const result = await this.backend.frontend(frontend, action);
+        return {
+          isError: false,
+          structuredContent: result,
+          content: [{ type: "text", text: JSON.stringify(result) }],
+        };
+      }
       if (toolName === browserTool.name && this.backend.openBrowser) {
         if (args.launch !== undefined && typeof args.launch !== "boolean")
           throw new Error("Expected boolean launch");

@@ -4,7 +4,12 @@ set -euo pipefail
 art=$(realpath "${BESPRITED_ART:-$PWD}")
 state=${XDG_STATE_HOME:-$HOME/.local/state}/besprited/container
 mkdir -m 700 -p "$state"
+extra=()
+if [[ -n "${BESPRITED_CONTROL:-}" ]]; then
+  [[ -S "$BESPRITED_CONTROL" ]] || { echo "Expected a Besprited control socket" >&2; exit 1; }
+  extra+=(--mount "type=bind,source=$BESPRITED_CONTROL,target=/control.sock" -e BESPRITED_CONTROL=/control.sock)
+fi
 exec docker run --rm -i --init --network=host --user "$(id -u):$(id -g)" \
     --mount "type=bind,source=$art,target=$art" --workdir "$art" \
     --mount "type=bind,source=$state,target=/state" \
-    "${BESPRITED_IMAGE:-ghcr.io/hiddenswitch/besprited-mcp:latest}" "$@"
+    "${extra[@]}" "${BESPRITED_IMAGE:-ghcr.io/hiddenswitch/besprited-mcp:latest}" "$@"

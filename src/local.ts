@@ -1,3 +1,4 @@
+import { request } from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, realpath } from "node:fs/promises";
@@ -26,8 +27,10 @@ export function localBackend(web?: string): BespritedMcpBackend {
     (p) =>
       ["html", "js", "wasm", "data"].every((ext) => existsSync(path.join(p, "besprited." + ext))),
   );
+  const socketPath = process.env.BESPRITED_CONTROL ||
+    (process.env.XDG_RUNTIME_DIR && path.join(process.env.XDG_RUNTIME_DIR, "besprited/control.sock"));
   const actor = "mcp-" + randomUUID();
-  let current: { peer: BespritedMcpBackend; file: string; origin: string } | undefined;
+  let current: { document: string; peer: BespritedMcpBackend; file: string; origin: string } | undefined;
 
   async function ticket(
     file: string,
@@ -87,7 +90,7 @@ export function localBackend(web?: string): BespritedMcpBackend {
       const status = await peer.getStatus!();
       const canonical = await realpath(file);
       const previous = current;
-      current = { peer, file: canonical, origin };
+      current = { peer, file: canonical, origin, document };
       await previous?.peer.close?.();
       return { open: true, filePath: canonical, backend: origin, ...status };
     } catch (e) {
@@ -107,6 +110,38 @@ export function localBackend(web?: string): BespritedMcpBackend {
     createFile(file, width, height) {
       return mount(file, { width, height });
     },
+    frontend: socketPath && existsSync(socketPath) ? async (frontend, action) => {
+      const body: Record<string, unknown> = { frontend, action };
+      if (action !== "disconnect") {
+        const { file, origin, document } = target();
+        body.document = document;
+        if (action === "show") {
+          const grant = await ticket(file, true);
+          if (grant.origin !== origin || grant.document !== document)
+            throw new Error("Document service changed. Reopen the file first.");
+          Object.assign(body, grant, { name: path.basename(file) });
+        }
+      }
+      return new Promise<Record<string, unknown>>((resolve, reject) => {
+        const req = request({
+          socketPath, method: "POST", path: "/control",
+          headers: { "Content-Type": "application/json" },
+        }, res => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", chunk => { text += chunk; });
+          res.on("error", reject);
+          res.on("end", () => {
+            if (res.statusCode !== 200) return reject(new Error(text || "Screen unavailable"));
+            try { resolve(JSON.parse(text)); }
+            catch { reject(new Error("Invalid frontend response")); }
+          });
+        });
+        req.on("error", reject);
+        req.setTimeout(5000, () => req.destroy(new Error("Frontend timed out")));
+        req.end(JSON.stringify(body));
+      });
+    } : undefined,
     async openBrowser(launch) {
       const { file, origin } = target();
       const t = await ticket(file, true);

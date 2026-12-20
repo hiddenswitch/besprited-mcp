@@ -207,3 +207,51 @@ test(
     assert.equal(new URL(first.joinUrl).search, "");
   },
 );
+
+test("paired screen receives only selected files", {
+  skip: !process.env.BESPRITED_FRONTEND_TEST,
+  timeout: 90000,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || process.cwd(), "screen-"));
+  const call = client(t, dir);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM || "/usr/bin/google-chrome",
+    args: ["--use-angle=swiftshader", "--enable-webgl"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.on("pageerror", err => console.error(err.message));
+  await page.goto(process.env.BESPRITED_FRONTEND_TEST);
+  await page.waitForFunction(() => document.querySelector("section strong")?.textContent.length === 12);
+  const code = await page.locator("section strong").textContent();
+  const spectator = await browser.newPage();
+  await spectator.goto(process.env.BESPRITED_FRONTEND_TEST);
+  await spectator.waitForFunction(() => document.querySelector("section strong")?.textContent.length === 12);
+  assert.equal(await page.locator("[data-doc]").count(), 0);
+  const create = filePath => call("create", {filePath, width: 16, height: 16});
+  await create("one.aseprite");
+  const {frontend} = await call("frontend", {frontend: code});
+  await assert.rejects(call("frontend", {frontend: code}), /unavailable/);
+  const ready = (count, rev) => page.waitForFunction(([n, r]) =>
+    sessions.size === n && sessions.get(active)?.opened &&
+    sessions.get(active).session.editor.getRevision() === r, [count, rev], {timeout: 20000});
+  await ready(1, 0);
+  await call("paint", {frame: 0, layer: 0, pixels: [{x: 1, y: 2, rgba: [255, 0, 0, 255]}]});
+  await ready(1, 1);
+  await create("two.aseprite");
+  await call("frontend", {frontend});
+  await ready(2, 0);
+  assert.equal(await spectator.locator("[data-doc]").count(), 0);
+  await page.evaluate(async () => {
+    const s = sessions.get(active).session;
+    await s.submit({ action: "paint", native: true, frame: 0, pixels: [[0, 5, 1, 0xff220cfd]] });
+    await s.submit({ action: "save" });
+  });
+  assert.equal((await call("status")).saved, 1);
+  await call("frontend", {frontend, action: "close"});
+  await ready(1, 1);
+  assert.deepEqual(await page.locator("[data-doc]").allTextContents(), ["one.aseprite"]);
+  await call("frontend", {frontend, action: "disconnect"});
+  await page.getByText(/Disconnected ·/).waitFor();
+  await assert.rejects(call("frontend", {frontend}), /unavailable/);
+});

@@ -30,9 +30,13 @@ The launcher mounts that directory read/write at its original path. Without `BES
 
 To update, repeat the pull and restart the client. Set `BESPRITED_IMAGE` to pin a tag or digest. The native installation below also supports the legacy Playwright commands.
 
+## Paired browsers
+
+An optional [frontend gateway](gateway/README.md) lets a trusted local MCP operator assign documents to an HTTPS browser. Use `besprited_frontend` with a code supplied directly by the person at that screen. Each shared document grants edit and save access. Ordinary `besprited_open` and `besprited_create` calls remain private. The gateway runs separately on the MCP host.
+
 ## Publication and rebuilds
 
-The Container workflow builds and smoke-tests both images on native GitHub runners. After publishing, it pulls the shared tag anonymously on each architecture and repeats the smoke test. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.1.1` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
+The Container workflow builds and smoke-tests both images on native GitHub runners. After publishing, it pulls the shared tag anonymously on each architecture and repeats the smoke test. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.2.0` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
 
 The [runtime releases](https://github.com/hiddenswitch/besprited-mcp/releases) include the corresponding Besprited source with its submodules and license. To upgrade the worker and editor together, run **Rebuild Besprited runtime** with a full [fork](https://github.com/hiddenswitch/forks-besprited) commit SHA. For a local rebuild run `packaging/build-runtime.sh /absolute/recursive/Besprited /absolute/build-cache` with a fresh writable cache. Publish the AMD64 runtime, source and SHA256SUMS from the release directory as `runtime-<fork SHA>`.
 

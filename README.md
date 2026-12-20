@@ -1,12 +1,38 @@
 # `@hiddenswitch/besprited-mcp`
 
-Standalone Besprited WebAssembly browser `MessageChannel` bridge, session broker, Playwright Unix-socket host, and Model Context Protocol (MCP) server for live `.ase` / `.aseprite` pixel-art editing.
+MCP opens a native shared document by default. Use it without Chromium, then attach browser editors on demand. The Playwright host, browser MessageChannel bridge, session broker and explicit remote document connections remain available.
 
-Supports both:
-1. **Local CLI / Game Project MCP Workflows** (Dinky Diner, Tennis Academy, Mini Golf, Claude Code, Antigravity) — launching or attaching to a live Besprited WASM editor in Chromium via Playwright + COOP/COEP HTTP + optional Unix domain socket (`bridge.sock`).
-2. **Embedded Web App & Multi-Tenant Session Transport** (Spellsource Workshop) — embedding same-origin `besprited.html` in an `<iframe>`, driving `besprited:connect` over `MessageChannel`, and brokering live agent operations via `RedisEditorSessionStore` or `InMemoryEditorSessionStore`.
+## Local shared editing
 
----
+Start `node dist/cli.js` for stdio MCP. With `--file /absolute/path/art.aseprite` it starts or joins that document immediately. Otherwise the first open or create starts the writer. No project manifest, daemon command, port selection or token setup is needed.
+
+| Tool | Example arguments |
+|---|---|
+| `besprited_create` | `{"filePath":"sketch.aseprite","width":64,"height":64}` |
+| `besprited_open` | `{"filePath":"sketch.aseprite"}` |
+| `besprited_list_layers` | `{}` |
+| `besprited_paint` | `{"layer":0,"pixels":[{"x":2,"y":3,"rgba":[255,80,30,255]}]}` |
+| `besprited_capture_region` | `{"x":0,"y":0,"width":8,"height":8,"zoom":8}` |
+| `besprited_save` | `{}` |
+| `besprited_status` | `{}` |
+| `besprited_open_browser` | `{}` to request desktop launch or `{"launch":false}` for the URL only |
+
+Creation exclusively writes a one-frame transparent RGBA file with a single editable layer (1–4096 pixels per axis). Paths resolve from the MCP process directory. Open accepts existing regular .ase or .aseprite files. Symlink files and hard links are refused. Shared operations save **in place**. Successful MCP mutations also request export. Read `revision`, `saved` and `pending` to check browser edits. Use `expectedRevision` for guarded writes. Pixel annotations use ordinary shared layers. For a new file after the example paint, use `besprited_structure` with `{"kind":"add-layer","parent":-1,"after":0,"name":"Notes","expectedRevision":1}`, paint with `layerPath:"Notes"` and inspect with `besprited_review_notes`.
+
+Each stdio process targets one file. Opening a different file changes only that client. Other clients can open the original path and subscribe independently. Each browser call issues a separate author identity and returns a **private edit link** in `joinUrl`. Keep it out of logs, tickets and source control. On Linux with a desktop, `launchRequested` reports whether the OS opener started. Paste the link into a local browser if necessary. To combine documents, in an existing local editor click **Join another file** and paste the other file’s link. Each tab shows its backend port and maintains its own subscription. **Close tab** disconnects only that replica. Open a fresh link for each additional author or after expiry. Local URLs work on the same machine. For access from another device use the explicit authenticated remote service.
+
+### One-time runtime installation
+
+Use Node 22.4+ with global WebSocket, Linux, Python 3.11+ and the matching Besprited checkout. Install its `server/requirements.txt` in the interpreter selected by `BESPRITED_PYTHON` (default `python3`). Build MCP with `npm run build`. Build the native target `besprited-document-server` as described in Besprited’s `server/README.md`. Browser attachment additionally needs a matching WASM bundle built before opening the file.
+
+- `BESPRITED_ROOT` defaults to the sibling Besprited checkout.
+- `BESPRITED_WORKER` defaults to `.local-runtime/besprited-document-server` in this package if installed, otherwise `$BESPRITED_ROOT/build-native/bin/besprited-document-server`.
+- `BESPRITED_DIR` selects the directory containing besprited.html, .js, .data and .wasm. Defaults to `.local-runtime/web` or `$BESPRITED_ROOT/build/web/bin`. The optional local runtime paths can be symlinks.
+- Keep all clients on the same private state directory. Default `$XDG_STATE_HOME/besprited/mcp` or `~/.local/state/besprited/mcp`. Override with `BESPRITED_STATE_DIR` (0700). The directory contains project data and journals. Preserve it across restarts. Avoid other writers, including external art editors and Git checkouts while the document is managed.
+- The writer exits after the last client disconnects and the idle timeout elapses (`BESPRITED_IDLE_SECONDS`, default 900). Reopening the same path restores the journal. A restart invalidates prior join URLs. Credentials expire after 24 hours. Reopen to renew.
+- `BESPRITED_DOCUMENT_URL`, `BESPRITED_DOCUMENT_ID` and `BESPRITED_DOCUMENT_TOKEN` still pin the client to a remote writer. A watch socket still selects the existing bridge. Explicit `--playwright`, `--headed`, `--headless` or separate CLI output paths select the legacy browser host.
+
+Run `node --test test/local-service.test.cjs` with the runtime installed and Chrome available. The test uses isolated files, two stdio clients, two browser pages, two backends, Notes, save, idle restart and simultaneous reopen. Desktop dispatch uses a test opener.
 
 ## Features & Supported Live Operations
 

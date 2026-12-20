@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { localBackend } from "./local";
 import { createDocumentBackend } from "./document-backend";
 import path from "node:path";
 import {
@@ -210,6 +211,9 @@ function createManagedPlaywrightBackend(opts: ParsedCliArgs): BespritedMcpBacken
 }
 
 async function runMcpStdio(opts: ParsedCliArgs): Promise<void> {
+  const legacy = process.argv.includes("--playwright") || process.argv.includes("--headed") ||
+    process.argv.includes("--headless") || !!opts.outputPath || !!opts.copyOutputPath ||
+    process.env.BESPRITED_HEADED === "1";
   const backend = process.env.BESPRITED_DOCUMENT_URL
     ? await createDocumentBackend({
         url: process.env.BESPRITED_DOCUMENT_URL,
@@ -218,7 +222,8 @@ async function runMcpStdio(opts: ParsedCliArgs): Promise<void> {
       })
     : opts.socketPath
     ? createSocketMcpBackend(opts.socketPath, { captureMirrorPath: opts.mirrorPath })
-    : createManagedPlaywrightBackend(opts);
+    : legacy ? createManagedPlaywrightBackend(opts) : localBackend(opts.bespritedDir);
+  if (backend.createFile && opts.filePath) await backend.openFile!(opts.filePath);
 
   const server = new BespritedMcpServer({
     backend,
@@ -230,7 +235,8 @@ async function runMcpStdio(opts: ParsedCliArgs): Promise<void> {
   const cleanup = async () => {
     await transport.close();
     await backend.close?.();
-    process.exit(0);
+    process.stdin.pause();
+    process.exitCode = 0;
   };
   process.stdin.on("end", () => void cleanup());
   process.on("SIGINT", () => void cleanup());

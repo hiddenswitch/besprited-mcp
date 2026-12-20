@@ -19,3 +19,5 @@ dist/
 /inspection.d.ts
 /watchdog.js
 /watchdog.d.ts
+
+/.local-runtime/

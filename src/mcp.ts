@@ -75,6 +75,8 @@ export interface BespritedOperationExecutionResult {
 type ReviewOperations = Pick<PatchReviews, "preview" | "apply">;
 
 export interface BespritedMcpBackend {
+  createFile?(filePath: string, width: number, height: number): Promise<Record<string, unknown>>;
+  openBrowser?(launch: boolean): Promise<Record<string, unknown>>;
   reviews?: ReviewOperations;
   copyRegion?(options: RegionCopyRequest): Promise<{
     document: string; sourceDocument: string; sourceGeneration: string;
@@ -98,11 +100,11 @@ export interface BespritedMcpServerOptions {
 }
 
 const DEFAULT_INSTRUCTIONS = [
-  "Live Besprited WASM pixel-art editor MCP server.",
+  "Besprited pixel-art editor. When available, use besprited_open or besprited_create to select a file and besprited_open_browser for an optional private frontend.",
   "1. Prefer non-mutating document inspection tools before editing: besprited_list_layers, besprited_capture_region (defaults to 8x nearest-neighbor zoom so pixel defects are clearly visible; coordinates stay native 1x), besprited_review_notes, besprited_probe_pixels, besprited_audit_outlines, besprited_inspect_fills, and besprited_validate_groups.",
   "2. Use besprited_snapshot, besprited_preview_patch, and besprited_compare to preview alternatives in memory and verify exact changed pixel counts and per-layer changed bounds.",
   "3. Apply focused 1x1 native-grid edits with besprited_paint (supports single layer/layerPath or multi-layer batches in a single undo step, plus expectedRevision stale-revision guard).",
-  "4. Revert cleanly with besprited_undo (and restore with besprited_redo). Keep besprited_capture for full SDL editor UI viewport screenshots.",
+  "4. Revert cleanly with besprited_undo (and restore with besprited_redo). besprited_capture returns a shared document composite or the legacy editor viewport.",
   "5. Read besprited://guides/drawing for Derek Yu pixel-art critique rules and besprited://guides/dimetric for 2:1 dimetric construction.",
 ].join("\n");
 
@@ -199,6 +201,31 @@ const readRevisions = {
   minimumRevision: { type: "integer", minimum: 0, description: "Reject revisions below this value." },
 };
 
+const createTool = {
+  name: "besprited_create",
+  description:
+    "Create and target a new transparent RGBA ASE file. Never overwrite an existing file.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      filePath: { type: "string" },
+      width: { type: "integer", minimum: 1, maximum: 4096 },
+      height: { type: "integer", minimum: 1, maximum: 4096 },
+    },
+    required: ["filePath", "width", "height"],
+    additionalProperties: false,
+  },
+};
+const browserTool = {
+  name: "besprited_open_browser",
+  description:
+    "Request a local browser for the current document. Returns a private edit URL. Use launch:false for URL only. Use Join another file to add it to an existing editor.",
+  inputSchema: {
+    type: "object",
+    properties: { launch: { type: "boolean", default: true } },
+    additionalProperties: false,
+  },
+};
 const copyTool = {
   name: "besprited_copy_region",
   description: "Replace a rectangle in the current shared document with the visible composite of another authorized document, including transparent pixels. Use zero-based frames and layer. Both revisions are required. One undo step, up to 32,768 pixels. Call besprited_save separately to export.",
@@ -209,7 +236,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_capture",
     description:
-      "Capture the current live Besprited SDL editor UI viewport (including panels, zoom, overlays) as a PNG without modifying the document. For clean pixel-art crops independent of editor viewport/panels, use besprited_capture_region.",
+      "Capture the current shared composite or legacy SDL editor viewport as a PNG without modifying the document. For clean pixel-art crops independent of editor viewport/panels, use besprited_capture_region.",
     inputSchema: {
       type: "object",
       properties: readRevisions,
@@ -789,7 +816,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_open",
     description:
-      "Open or switch the active .ase/.aseprite document in the live Besprited browser host.",
+      "Target an existing ASE file for this MCP client. Local shared documents save in place, independently of browser focus.",
     inputSchema: {
       type: "object",
       properties: {
@@ -825,7 +852,7 @@ const TOOL_DESCRIPTORS = [
 
 export class BespritedMcpServer {
   private readonly backend: BespritedMcpBackend;
-  private readonly reviews: ReviewOperations;
+  private reviews: ReviewOperations;
   private readonly name: string;
   private readonly version: string;
   private readonly captureMirrorPath?: string;
@@ -901,7 +928,14 @@ export class BespritedMcpServer {
         return {
           jsonrpc: "2.0",
           id: req.id ?? null,
-          result: { tools: this.backend.copyRegion ? [...TOOL_DESCRIPTORS, copyTool] : TOOL_DESCRIPTORS },
+          result: {
+            tools: [
+              ...TOOL_DESCRIPTORS,
+              ...(this.backend.copyRegion ? [copyTool] : []),
+              ...(this.backend.createFile ? [createTool] : []),
+              ...(this.backend.openBrowser ? [browserTool] : []),
+            ],
+          },
         };
       }
 
@@ -1826,6 +1860,30 @@ export class BespritedMcpServer {
         };
       }
 
+      if (toolName === browserTool.name && this.backend.openBrowser) {
+        if (args.launch !== undefined && typeof args.launch !== "boolean")
+          throw new Error("Expected boolean launch");
+        const result = await this.backend.openBrowser(args.launch !== false);
+        return {
+          isError: false,
+          structuredContent: result,
+          content: [{ type: "text", text: "Private edit link: " + result.joinUrl }],
+        };
+      }
+      if (toolName === createTool.name && this.backend.createFile) {
+        const size = z.number().int().min(1).max(4096);
+        const input = z
+          .object({ filePath: z.string().min(1), width: size, height: size })
+          .strict()
+          .parse(args);
+        const result = await this.backend.createFile(input.filePath, input.width, input.height);
+        this.reviews = new PatchReviews(this.backend);
+        return {
+          isError: false,
+          structuredContent: result,
+          content: [{ type: "text", text: JSON.stringify(result) }],
+        };
+      }
       if (toolName === "besprited_open") {
         if (!this.backend.openFile) {
           throw new Error("This Besprited MCP backend is pinned to an external session.");
@@ -1838,6 +1896,7 @@ export class BespritedMcpServer {
           typeof args.outputPath === "string" ? args.outputPath : undefined,
           typeof args.copyOutputPath === "string" ? args.copyOutputPath : undefined
         );
+        if (!this.backend.reviews) this.reviews = new PatchReviews(this.backend);
         return {
           isError: false,
           content: [
@@ -2032,7 +2091,7 @@ export class BespritedMcpStdioTransport {
 
   private async processLine(line: string): Promise<void> {
     const response = await this.server.handleRawJson(line);
-    if (response !== null && !this.closed) {
+    if (response !== null) {
       this.output.write(`${JSON.stringify(response)}\n`);
     }
   }

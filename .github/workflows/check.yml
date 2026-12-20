@@ -1,0 +1,24 @@
+name: Check MCP
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+      - run: npm install --global corepack
+      - run: corepack yarn install --immutable
+      - run: npm run test:unit
+      - run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: besprited-mcp-client
+          path: hiddenswitch-besprited-mcp-*.tgz
+          if-no-files-found: error

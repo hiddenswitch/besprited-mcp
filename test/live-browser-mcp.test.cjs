@@ -9,11 +9,11 @@ const { PNG } = require("pngjs");
 
 const pkg = require("../dist/index.js");
 
-const ASEPRITE_BIN = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
+const ASEPRITE_BIN = process.env.ASEPRITE || "aseprite";
 const CHROME_BIN = process.env.CHROMIUM || "/usr/bin/google-chrome";
 const BESPRITED_DIR =
   process.env.BESPRITED_DIR ||
-  "/home/administrator/Documents/spellsource/spellsource-web/public/static/besprited";
+  path.resolve(__dirname, "../.local-runtime/web");
 
 function countColor(png, rgba) {
   let count = 0;

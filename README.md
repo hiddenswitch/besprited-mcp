@@ -23,7 +23,7 @@ Each stdio process targets one file. Opening a different file changes only that 
 
 ### One-time runtime installation
 
-Use Node 22.4+ with global WebSocket, Linux, Python 3.11+ and the matching Besprited checkout. Install its `server/requirements.txt` in the interpreter selected by `BESPRITED_PYTHON` (default `python3`). Build MCP with `npm run build`. Build the native target `besprited-document-server` as described in Besprited’s `server/README.md`. Browser attachment additionally needs a matching WASM bundle built before opening the file.
+Use Node 26 with global WebSocket, Linux, Python 3.11+ and the matching Besprited checkout. Install its `server/requirements.txt` in the interpreter selected by `BESPRITED_PYTHON` (default `python3`). Install dependencies with `corepack yarn install --immutable` and build MCP with `npm run build`. Build the native target `besprited-document-server` as described in Besprited’s `server/README.md`. Browser attachment additionally needs a matching WASM bundle built before opening the file.
 
 - `BESPRITED_ROOT` defaults to the sibling Besprited checkout.
 - `BESPRITED_WORKER` defaults to `.local-runtime/besprited-document-server` in this package if installed, otherwise `$BESPRITED_ROOT/build-native/bin/besprited-document-server`.
@@ -77,11 +77,11 @@ This configuration lets the MCP server manage Chromium directly.
     "besprited": {
       "command": "node",
       "args": [
-        "/home/administrator/Documents/worktrees-besprited/besprited-mcp/dist/cli.js",
+        "/path/to/besprited-mcp/dist/cli.js",
         "--headless"
       ],
       "env": {
-        "BESPRITED_DIR": "/home/administrator/.cache/besprited/v1.26.12-spellsource.7"
+        "BESPRITED_DIR": "/path/to/besprited/web"
       }
     }
   }
@@ -90,13 +90,13 @@ This configuration lets the MCP server manage Chromium directly.
 
 Then call `besprited_open` with `{ "filePath": "/path/to/sprite.aseprite" }` (or pass `--file /path/to/sprite.aseprite --out /path/to/output.aseprite` in `args`). Pass `--headed` (or `BESPRITED_HEADED=1`) to watch edits live on your desktop — headed mode defaults to native window sizing (`viewport: null`) so resizing or maximizing the browser window resizes the editor cleanly (override with `--window-size WxH`, `--maximize`, `--viewport WxH`, or `--dpr <scale>`).
 
-### Option B: Persistent Co-Editing Window + Unix Socket Daemon (Dinky Diner Workflow)
+### Option B: Persistent Co-Editing Window + Unix Socket Daemon
 
 Keep a persistent headed Besprited window open so both human artist and MCP agent edit and observe the same live document across agent restarts:
 
 ```bash
 # Terminal 1: Start the live headed Besprited window + Unix socket bridge
-node /home/administrator/Documents/worktrees-besprited/besprited-mcp/dist/cli.js watch \
+node /path/to/besprited-mcp/dist/cli.js watch \
   --headed \
   --file ./current.aseprite \
   --out ./local-edits.aseprite \
@@ -112,7 +112,7 @@ Configure `.mcp.json` to attach to `./bridge.sock`:
     "besprited": {
       "command": "node",
       "args": [
-        "/home/administrator/Documents/worktrees-besprited/besprited-mcp/dist/cli.js",
+        "/path/to/besprited-mcp/dist/cli.js",
         "--socket",
         "/path/to/bridge.sock"
       ]

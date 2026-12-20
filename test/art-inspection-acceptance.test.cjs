@@ -40,7 +40,7 @@ const STAGED_RIVIERA_37 = path.resolve(
   "../../scratch/riviera-group-test/riviera-37-copy.aseprite"
 );
 const EXPECTED_GOLDEN_PNG =
-  "/home/administrator/.local/share/dinkydiner-art/mcp-review/expected.png";
+  process.env.EXPECTED_GOLDEN_PNG || path.join(path.dirname(STAGED_RIVIERA_37), "expected.png");
 const PERSISTENT_SCRATCH_ROOT = path.resolve(
   __dirname,
   "../../scratch/riviera-group-test/acceptance-runs"

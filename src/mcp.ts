@@ -861,7 +861,7 @@ export class BespritedMcpServer {
     this.backend = options.backend;
     this.reviews = this.backend.reviews ?? new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
-    this.version = options.version ?? "0.1.0";
+    this.version = options.version ?? "0.1.1";
     this.captureMirrorPath = options.captureMirrorPath;
   }
 

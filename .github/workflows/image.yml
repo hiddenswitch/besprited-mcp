@@ -14,28 +14,76 @@ env:
   IMAGE: ghcr.io/hiddenswitch/besprited-mcp
 jobs:
   container:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Build Linux image
-        run: docker build --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
+      - name: Build native Linux image
+        run: |
+          docker build --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" -t mcp:test .
+          test "$(docker image inspect mcp:test --format '{{.Architecture}}')" = "$ARCH"
       - name: Exercise installed MCP, worker and browser assets
-        run: timeout 90 python3 packaging/smoke.py "$IMAGE:sha-$GITHUB_SHA"
-      - name: Publish tested image
+        run: timeout 90 python3 packaging/smoke.py mcp:test
+      - name: Push tested architecture
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:sha-$GITHUB_SHA"
+          target="$IMAGE:build-$GITHUB_RUN_ID-$ARCH"
+          docker tag mcp:test "$target"
+          docker push "$target"
+          docker logout ghcr.io
+  publish:
+    needs: container
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    outputs:
+      tag: ${{ steps.index.outputs.tag }}
+    steps:
+      - name: Publish both platforms under one tag
+        id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           tag=latest
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:$tag"
-          docker push "$IMAGE:$tag"
+          docker buildx imagetools create -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:$tag" \
+            "$IMAGE:build-$GITHUB_RUN_ID-amd64" "$IMAGE:build-$GITHUB_RUN_ID-arm64"
           docker logout ghcr.io
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: publish
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Pull anonymously and test on native hardware
+        env:
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          docker pull "$IMAGE:$TAG"
+          test "$(docker image inspect "$IMAGE:$TAG" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          timeout 90 python3 packaging/smoke.py "$IMAGE:$TAG"

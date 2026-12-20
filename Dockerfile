@@ -15,9 +15,11 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libwebpmux3 libwebpdemux2 libfreetype6 libssl3t64 libsdl3-image0 libpixman-1-0 libtinyxml2-11 \
     && rm -rf /var/lib/apt/lists/*
 COPY packaging/runtime.lock /opt/runtime.lock
+ARG TARGETARCH
 RUN set -eu; . /opt/runtime.lock; \
-    curl --retry 3 -fsSL "https://github.com/hiddenswitch/besprited-mcp/releases/download/runtime-${REVISION}/runtime-linux-amd64.tar.gz" -o /tmp/runtime.tar.gz; \
-    echo "$SHA256  /tmp/runtime.tar.gz" | sha256sum -c -; \
+    case "$TARGETARCH" in amd64) digest=$SHA256 ;; arm64) digest=$SHA256_ARM64 ;; *) exit 1 ;; esac; \
+    curl --retry 3 -fsSL "https://github.com/hiddenswitch/besprited-mcp/releases/download/runtime-${REVISION}/runtime-linux-${TARGETARCH}.tar.gz" -o /tmp/runtime.tar.gz; \
+    echo "$digest  /tmp/runtime.tar.gz" | sha256sum -c -; \
     tar xzf /tmp/runtime.tar.gz -C /opt; rm /tmp/runtime.tar.gz; \
     test "$(cat /opt/runtime/REVISION)" = "$REVISION"; \
     if ldd /opt/runtime/bin/besprited-document-server | grep "not found"; then exit 1; fi

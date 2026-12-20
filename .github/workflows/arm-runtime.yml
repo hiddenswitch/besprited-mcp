@@ -1,5 +1,13 @@
 name: Build ARM64 runtime with the pinned web editor
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Besprited commit SHA for a new runtime release
+        type: string
+      amd64_sha256:
+        description: Corresponding AMD64 runtime SHA-256
+        type: string
 permissions:
   contents: read
 jobs:
@@ -11,8 +19,17 @@ jobs:
         with:
           persist-credentials: false
       - id: pin
+        env:
+          REV: ${{ inputs.revision }}
+          DIGEST: ${{ inputs.amd64_sha256 }}
         run: |
-          source packaging/runtime.lock
+          if [[ -z "$REV" && -z "$DIGEST" ]]; then
+            source packaging/runtime.lock
+          else
+            [[ "$REV" =~ ^[0-9a-f]{40}$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+            REVISION=$REV
+            SHA256=$DIGEST
+          fi
           echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
           curl -fsSL --retry 3 "https://github.com/hiddenswitch/besprited-mcp/releases/download/runtime-$REVISION/runtime-linux-amd64.tar.gz" -o editor.tar.gz
           echo "$SHA256  editor.tar.gz" | sha256sum -c -

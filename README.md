@@ -4,7 +4,7 @@ MCP opens a native shared document by default. Use it without Chromium, then att
 
 ## Install from GHCR
 
-Use Linux x86-64 with Docker Engine. The image includes Node, the MCP server, the native Besprited worker and a matching WebAssembly editor. You can draw without a browser. No Node or Python installation is needed on the host.
+Use Docker Engine on Linux AMD64 (x86-64) or ARM64 (AArch64). Docker selects the native image automatically for `latest` and versions starting with `v0.1.1`. The image includes Node, the MCP server, the native Besprited worker and a matching WebAssembly editor. You can draw without a browser. No Node or Python installation is needed on the host.
 
 ```sh
 docker pull ghcr.io/hiddenswitch/besprited-mcp:latest
@@ -32,9 +32,11 @@ To update, repeat the pull and restart the client. Set `BESPRITED_IMAGE` to pin 
 
 ## Publication and rebuilds
 
-The Container workflow builds and smoke-tests pull requests. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.1.0` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
+The Container workflow builds and smoke-tests both images on native GitHub runners. After publishing, it pulls the shared tag anonymously on each architecture and repeats the smoke test. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.1.1` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
 
-The [runtime releases](https://github.com/hiddenswitch/besprited-mcp/releases) include the corresponding Besprited source with its submodules and license. To upgrade the worker and editor together, run **Rebuild Besprited runtime** with a full [fork](https://github.com/hiddenswitch/forks-besprited) commit SHA. For a local rebuild run `packaging/build-runtime.sh /absolute/recursive/Besprited /absolute/build-cache` with a fresh writable cache. Publish the resulting runtime, source and SHA256SUMS from the release directory as `runtime-<fork SHA>`, then update the revision and runtime digest in the lock file. Test with `docker build -t besprited-mcp .` and `python3 packaging/smoke.py besprited-mcp`.
+The [runtime releases](https://github.com/hiddenswitch/besprited-mcp/releases) include the corresponding Besprited source with its submodules and license. To upgrade the worker and editor together, run **Rebuild Besprited runtime** with a full [fork](https://github.com/hiddenswitch/forks-besprited) commit SHA. For a local rebuild run `packaging/build-runtime.sh /absolute/recursive/Besprited /absolute/build-cache` with a fresh writable cache. Publish the AMD64 runtime, source and SHA256SUMS from the release directory as `runtime-<fork SHA>`.
+
+To build ARM64 with the same editor, run **Build ARM64 runtime with the pinned web editor** using the new fork SHA and AMD64 runtime SHA-256 as inputs. With no inputs it uses the current lock file. Upload the resulting `runtime-linux-arm64.tar.gz` and its checksum to the same release. Update `REVISION`, `SHA256` (AMD64) and `SHA256_ARM64` together in the lock file. Test with `docker build -t besprited-mcp .` and `python3 packaging/smoke.py besprited-mcp`.
 
 ## Local shared editing
 

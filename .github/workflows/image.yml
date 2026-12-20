@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build Linux image
-        run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
+        run: docker build --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:sha-$GITHUB_SHA" .
       - name: Exercise installed MCP, worker and browser assets
         run: timeout 90 python3 packaging/smoke.py "$IMAGE:sha-$GITHUB_SHA"
       - name: Publish tested image

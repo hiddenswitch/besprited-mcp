@@ -27,5 +27,10 @@ git -C "$src" submodule foreach --quiet --recursive '
   git archive --prefix="Besprited/$displaypath/" HEAD > "$stage/module.tar" &&
   tar --concatenate --file="$stage/source.tar" "$stage/module.tar"'
 gzip -n -c "$stage/source.tar" > "$out/source.tar.gz"
-tar -C "$stage" -czf "$out/runtime-linux-amd64.tar.gz" runtime
+case $(uname -m) in
+  aarch64|arm64) arch=arm64 ;;
+  x86_64) arch=amd64 ;;
+  *) exit 1 ;;
+esac
+tar -C "$stage" -czf "$out/runtime-linux-$arch.tar.gz" runtime
 (cd "$out"; sha256sum *.tar.gz > SHA256SUMS; cat SHA256SUMS)

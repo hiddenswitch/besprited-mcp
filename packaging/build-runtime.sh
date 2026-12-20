@@ -9,6 +9,10 @@ docker run --rm -v "$src:/src:ro" -v "$work:/work" -w /work \
     cmake -S /src -B /work/native -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DENABLE_TESTS=OFF -DWITH_DESKTOP_INTEGRATION=OFF
     cmake --build /work/native --target besprited-document-server'
+if [[ -n "${3:-}" ]]; then
+  packaging/runtime.sh "$src" "$work/native/bin" "$3" "$work/release"
+  exit 0
+fi
 docker build -t besprited-web-builder "$src/emscripten"
 if [ ! -d "$work/vcpkg" ]; then
   git clone https://github.com/microsoft/vcpkg "$work/vcpkg"

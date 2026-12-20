@@ -1,0 +1,32 @@
+name: Build ARM64 runtime with the pinned web editor
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: pin
+        run: |
+          source packaging/runtime.lock
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          curl -fsSL --retry 3 "https://github.com/hiddenswitch/besprited-mcp/releases/download/runtime-$REVISION/runtime-linux-amd64.tar.gz" -o editor.tar.gz
+          echo "$SHA256  editor.tar.gz" | sha256sum -c -
+          tar xzf editor.tar.gz runtime/web
+      - uses: actions/checkout@v6
+        with:
+          repository: hiddenswitch/forks-besprited
+          ref: ${{ steps.pin.outputs.revision }}
+          path: upstream
+          persist-credentials: false
+          submodules: recursive
+      - run: packaging/build-runtime.sh upstream "$RUNNER_TEMP/besprited" runtime/web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-linux-arm64
+          path: ${{ runner.temp }}/besprited/release/runtime-linux-arm64.tar.gz
+          if-no-files-found: error

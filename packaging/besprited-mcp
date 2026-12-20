@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stdio launcher for Linux Docker Engine. Keep the same art directory for all clients.
+set -euo pipefail
+art=$(realpath "${BESPRITED_ART:-$PWD}")
+state=${XDG_STATE_HOME:-$HOME/.local/state}/besprited/container
+mkdir -m 700 -p "$state"
+exec docker run --rm -i --init --network=host --user "$(id -u):$(id -g)" \
+    --mount "type=bind,source=$art,target=$art" --workdir "$art" \
+    --mount "type=bind,source=$state,target=/state" \
+    "${BESPRITED_IMAGE:-ghcr.io/hiddenswitch/besprited-mcp:latest}" "$@"

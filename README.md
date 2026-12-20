@@ -2,6 +2,40 @@
 
 MCP opens a native shared document by default. Use it without Chromium, then attach browser editors on demand. The Playwright host, browser MessageChannel bridge, session broker and explicit remote document connections remain available.
 
+## Install from GHCR
+
+Use Linux x86-64 with Docker Engine. The image includes Node, the MCP server, the native Besprited worker and a matching WebAssembly editor. You can draw without a browser. No Node or Python installation is needed on the host.
+
+```sh
+docker pull ghcr.io/hiddenswitch/besprited-mcp:latest
+mkdir -p "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/hiddenswitch/besprited-mcp/main/packaging/besprited-mcp -o "$HOME/.local/bin/besprited-mcp"
+chmod +x "$HOME/.local/bin/besprited-mcp"
+```
+
+Set your MCP client's command to the installed script and choose the directory containing the art. Replace the example paths with absolute paths on your machine.
+
+```json
+{
+  "mcpServers": {
+    "besprited": {
+      "command": "/home/me/.local/bin/besprited-mcp",
+      "env": {"BESPRITED_ART": "/home/me/art"}
+    }
+  }
+}
+```
+
+The launcher mounts that directory read/write at its original path. Without `BESPRITED_ART` it uses the working directory. It runs with your UID, saves journals in `$XDG_STATE_HOME/besprited/container` (default `~/.local/state/besprited/container`), and uses host networking for the loopback-only editor. Mount only files you intend to edit. Keep the writer's MCP process running while using its browser tabs. Use `besprited_open_browser` with `{"launch":false}` and open the private URL on the same computer. The container has no desktop launcher. Do not share join URLs publicly.
+
+To update, repeat the pull and restart the client. Set `BESPRITED_IMAGE` to pin a tag or digest. The native installation below also supports the legacy Playwright commands.
+
+## Publication and rebuilds
+
+The Container workflow builds and smoke-tests pull requests. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.1.0` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
+
+The [runtime releases](https://github.com/hiddenswitch/besprited-mcp/releases) include the corresponding Besprited source with its submodules and license. To upgrade the worker and editor together, run **Rebuild Besprited runtime** with a full [fork](https://github.com/hiddenswitch/forks-besprited) commit SHA. For a local rebuild run `packaging/build-runtime.sh /absolute/recursive/Besprited /absolute/build-cache` with a fresh writable cache. Publish the resulting runtime, source and SHA256SUMS from the release directory as `runtime-<fork SHA>`, then update the revision and runtime digest in the lock file. Test with `docker build -t besprited-mcp .` and `python3 packaging/smoke.py besprited-mcp`.
+
 ## Local shared editing
 
 Start `node dist/cli.js` for stdio MCP. With `--file /absolute/path/art.aseprite` it starts or joins that document immediately. Otherwise the first open or create starts the writer. No project manifest, daemon command, port selection or token setup is needed.
@@ -21,7 +55,7 @@ Creation exclusively writes a one-frame transparent RGBA file with a single edit
 
 Each stdio process targets one file. Opening a different file changes only that client. Other clients can open the original path and subscribe independently. Each browser call issues a separate author identity and returns a **private edit link** in `joinUrl`. Keep it out of logs, tickets and source control. On Linux with a desktop, `launchRequested` reports whether the OS opener started. Paste the link into a local browser if necessary. To combine documents, in an existing local editor click **Join another file** and paste the other file’s link. Each tab shows its backend port and maintains its own subscription. **Close tab** disconnects only that replica. Open a fresh link for each additional author or after expiry. Local URLs work on the same machine. For access from another device use the explicit authenticated remote service.
 
-### One-time runtime installation
+### Native installation from source
 
 Use Node 26 with global WebSocket, Linux, Python 3.11+ and the matching Besprited checkout. Install its `server/requirements.txt` in the interpreter selected by `BESPRITED_PYTHON` (default `python3`). Install dependencies with `corepack yarn install --immutable` and build MCP with `npm run build`. Build the native target `besprited-document-server` as described in Besprited’s `server/README.md`. Browser attachment additionally needs a matching WASM bundle built before opening the file.
 

@@ -1,0 +1,47 @@
+"""Exercise the installed image on a disposable document without printing join credentials."""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder)
+    for name in ("art", "state"):
+        (root / name).mkdir(mode=0o700)
+    cmd = ["docker", "run", "--rm", "-i", "--network=host",
+           "--user", f"{os.getuid()}:{os.getgid()}",
+           "-v", f"{root}/art:/art", "-v", f"{root}/state:/state", sys.argv[1]]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def rpc(i, method, params):
+            msg = dict(jsonrpc="2.0", id=i, method=method, params=params)
+            print(json.dumps(msg), file=proc.stdin, flush=True)
+            reply = json.loads(proc.stdout.readline())
+            assert reply.get("id") == i and "result" in reply, method
+            result = reply["result"]
+            if result.get("isError"):
+                raise RuntimeError(result["content"][0]["text"])
+            return result
+
+        def call(i, name, **arguments):
+            return rpc(i, "tools/call", dict(name="besprited_" + name, arguments=arguments))
+
+        rpc(1, "initialize", dict(protocolVersion="2025-03-26", capabilities={},
+                                  clientInfo=dict(name="smoke", version="1")))
+        print('{"jsonrpc":"2.0","method":"notifications/initialized"}', file=proc.stdin, flush=True)
+        call(2, "create", filePath="/art/test.aseprite", width=8, height=8)
+        call(3, "paint", frame=0, layer=0, pixels=[dict(x=3, y=4, rgba=[255, 80, 30, 255])])
+        call(4, "save")
+        status = call(5, "status")["structuredContent"]
+        assert status["saved"] == status["revision"] == 1
+        editor = call(6, "open_browser", launch=False)["structuredContent"]
+        assert editor["joinUrl"].startswith(editor["backend"] + "/local#")
+        for page in ("/local", "/bridge.js", "/besprited.html", "/besprited.wasm", "/besprited.data"):
+            with urllib.request.urlopen(editor["backend"] + page, timeout=10) as response:
+                assert response.status == 200 and response.read(32), page
+        proc.stdin.close()
+        assert proc.wait(timeout=15) == 0
+    assert (root / "art/test.aseprite").stat().st_size > 128
+print("Verified native create, paint, save, local editor and WebAssembly assets")

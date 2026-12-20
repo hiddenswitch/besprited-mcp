@@ -1,0 +1,10 @@
+*
+!package.json
+!yarn.lock
+!.yarnrc.yml
+!tsconfig.json
+!scripts/
+!src/
+!references/
+!README.md
+!packaging/

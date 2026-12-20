@@ -1,0 +1,35 @@
+name: Rebuild Besprited runtime
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit SHA in hiddenswitch/forks-besprited
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check revision
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v6
+        with:
+          repository: hiddenswitch/forks-besprited
+          ref: ${{ inputs.revision }}
+          path: upstream
+          persist-credentials: false
+          submodules: recursive
+      - run: packaging/build-runtime.sh upstream "$RUNNER_TEMP/besprited"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: besprited-runtime-${{ inputs.revision }}
+          path: ${{ runner.temp }}/besprited/release/
+          if-no-files-found: error

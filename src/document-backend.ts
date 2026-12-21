@@ -1,3 +1,4 @@
+import type { LuaReply } from "./lua";
 import { requestTrace } from "./telemetry";
 import { copySharedRegion, openDocumentTransport, type DocumentEndpoint, networkOperations } from "./browser";
 import type { BespritedMcpBackend } from "./mcp";
@@ -17,6 +18,23 @@ export async function createDocumentBackend(
   const initial = await rpc.ready;
   revision = initial.revision;
   return {
+    runLua: initial.rights.includes("script") ? async ({ save, expectedRevision, ...args }) => {
+      if (save && !initial.rights.includes("export")) throw Error("Export denied");
+      const result = await rpc.request({
+        action: "lua", ...args, expectedRevision: expectedRevision ?? revision,
+      }, revision) as LuaReply & { duplicate?: boolean; saveRequested?: boolean };
+      if (result.duplicate)
+        throw Error("Lua already committed at revision " + result.revision + ". Capture again without rerunning.");
+      if (save || result.saveRequested) {
+        try {
+          result.saved = (await rpc.request({ action: "save", expectedRevision: result.revision }, revision)).saved;
+        } catch (err) {
+          result.saveError = "Lua completed at revision " + result.revision + ". Retry save only. " + String(err);
+        }
+      }
+      const { revision: committed, baseRevision, saved, saveError, stdout, frame, width, height, before, after, exports } = result;
+      return { document: endpoint.document, revision: committed, baseRevision, saved, saveError, stdout, frame, width, height, before, after, exports };
+    } : undefined,
     async copyRegion({ sourceDocument, sourceGeneration, ...options }) {
       if (!sourceDocument || typeof sourceDocument !== "string" || sourceDocument === endpoint.document)
         throw new Error("Specify a different source document ID");

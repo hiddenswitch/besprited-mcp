@@ -183,6 +183,11 @@ export function localBackend(web = process.env.BESPRITED_DIR): BespritedMcpBacke
       }
       return { joinUrl, launchRequested, backend: origin, document: t.document };
     },
+    async runLua(request) {
+      const { peer } = target();
+      if (!peer.runLua) throw Error("Lua requires a v0.6 runtime and script permission");
+      return peer.runLua(request);
+    },
     async connectWidget(options) {
       const readOnly = options?.readOnly === true;
       const { file, origin, document } = target();

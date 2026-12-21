@@ -16,7 +16,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/runtime"/{bin,server,web}
 cp "$src"/LICENSE.txt "$stage/runtime/"
-cp "$src"/server/{documents.py,managed.py,telemetry.py,workshop.html,requirements.txt} "$stage/runtime/server/"
+cp "$src"/server/{documents.py,managed.py,telemetry.py,lua_runner.py,drawing.lua,workshop.html,requirements.txt} "$stage/runtime/server/"
 cp "$native"/besprited-document-server "$stage/runtime/bin/"
 cp -R "$native/data" "$stage/runtime/bin/"
 cp "$web"/besprited.{data,html,js,wasm} "$stage/runtime/web/"

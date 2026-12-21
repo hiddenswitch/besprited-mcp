@@ -15,8 +15,8 @@ test(
     const a = localBackend(),
       b = localBackend();
     t.after(() => Promise.all([a.close(), b.close()]));
-    const make = async (backend, name) => {
-      await backend.createFile(path.join(dir, name + ".aseprite"), 256, 192);
+    const make = async (backend, name, w = 256, h = 192) => {
+      await backend.createFile(path.join(dir, name + ".aseprite"), w, h);
       const grant = await backend.connectWidget({});
       return {
         url: grant.backend.replace("http", "ws") + grant.wsPath,
@@ -188,6 +188,141 @@ test(
         true,
       ],
     );
+    const c = localBackend();
+    t.after(() => c.close());
+    const small = await make(c, "Icon", 32, 32);
+    await page.evaluate(
+      (ep) => ws.openDocumentTab(ep, { name: "Icon.aseprite", activate: true }),
+      small,
+    );
+    await shot("small");
+    assert.equal(width("small"), 32 * 8);
+    await page.evaluate(() => ws.setChrome("full"));
+    await shot("smallFull");
+    assert.equal(width("smallFull"), 32 * 8);
+    const mcp = new (require("../dist").BespritedMcpServer)({ backend: c });
+    const tool = async (name, args = {}) => {
+      const { result } = await mcp.handlePayload({
+        jsonrpc: "2.0",
+        method: "tools/call",
+        id: 1,
+        params: { name: "besprited_" + name, arguments: args, _meta: { returnOtelSpans: true } },
+      });
+      return result;
+    };
+    const draw = await tool("lua", {
+      expectedRevision: 0,
+      source: `local s=app.activeSprite
+        app.transaction(function()
+          local group=s:newGroup()
+          local layer=s:newLayer(group)
+          local im=Image(8,8)
+          for p in im:pixels() do p(Color(23,223,141)) end
+          s:newCel(layer,1,im,Point(10,10))
+          s:newFrame()
+          s:newTag(1,2).name="Walk"
+          s:setPalette(Palette(16))
+          s.palettes[1]:setColor(3,Color(23,223,141))
+        end)
+        print("private-log",_VERSION)
+        s:saveAs(s.filename)`,
+    });
+    assert.equal(draw.isError, false, draw.content[0].text);
+    assert.equal(draw.structuredContent.saved, 1);
+    assert.equal(draw.structuredContent.stdout, "private-log\tLua 5.4");
+    assert.equal(draw.structuredContent.changedPixels, 64);
+    const spans = draw._meta.otelSpans;
+    assert.ok(!JSON.stringify(spans).includes("private-log"));
+    for (const name of ["mcp.lua", "document.lua", "worker.lua-state", "worker.S1"])
+      assert.ok(
+        spans.some((s) => s.name === "besprited." + name),
+        name,
+      );
+    const images = (res) =>
+      res.content
+        .filter((c) => c.type === "image")
+        .map((c) => require("pngjs").PNG.sync.read(Buffer.from(c.data, "base64")));
+    const [composite, diff] = images(draw);
+    assert.equal(composite.width, 256);
+    assert.equal(diff.height, 256);
+    const offset = (80 * 256 + 80) * 4;
+    assert.equal(composite.data.readUInt32BE(offset), 0x17df8dff);
+    assert.equal(diff.data.readUInt32BE(offset), 0xff00dcff);
+    assert.equal(diff.data.readUInt32BE(offset - 4), 0);
+    const visible = async (rev, present) => {
+      await page.waitForFunction((n) => ws.listDocumentTabs()[2].revision === n, rev);
+      await shot("step" + rev);
+      assert.equal(image("step" + rev).data.includes(Buffer.from([23, 223, 141, 255])), present);
+    };
+    await visible(1, true);
+    assert.equal(
+      (await tool("lua", { expectedRevision: 0, source: "app.activeImage:clear()" })).isError,
+      true,
+    );
+    const undo = await tool("undo");
+    assert.equal(undo.isError, false, undo.content.at(-1).text);
+    assert.equal(images(undo)[1].width, 256);
+    await visible(2, false);
+    await tool("redo");
+    await visible(3, true);
+    await page.evaluate(() => ws.setChrome("minimal"));
+    const step = await tool("lua", {
+      expectedRevision: 3,
+      source: `local c=app.activeSprite.layers[2].layers[1]:cel(1)
+      c.image:drawPixel(1,1,Color(233,7,13))`,
+    });
+    assert.equal(step.isError, false, step.content[0].text);
+    assert.deepEqual(step.structuredContent.bounds, { x: 11, y: 11, width: 1, height: 1 });
+    await visible(4, true);
+    assert.ok(image("step4").data.includes(Buffer.from([233, 7, 13, 255])));
+    assert.deepEqual(await page.evaluate(() => errors), []);
     await page.evaluate(() => ws.close());
+  },
+);
+
+test(
+  "Lua protects earlier writers, bounds review images and terminates runaway code",
+  { timeout: 30000 },
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || process.cwd(), "lua-"));
+    process.env.BESPRITED_STATE_DIR = path.join(dir, "state");
+    const a = localBackend(),
+      b = localBackend(),
+      name = path.join(dir, "test.aseprite");
+    t.after(() => Promise.all([a.close(), b.close()]));
+    await a.createFile(name, 320, 260);
+    await b.openFile(name);
+    await a.executeOperation({
+      action: "paint",
+      frame: 0,
+      layer: 0,
+      pixels: [{ x: 1, y: 1, rgba: [2, 3, 4, 255] }],
+    });
+    const mcp = new (require("../dist").BespritedMcpServer)({ backend: b });
+    const { result } = await mcp.handlePayload({
+      jsonrpc: "2.0",
+      method: "tools/call",
+      id: 1,
+      params: {
+        name: "besprited_lua",
+        arguments: {
+          expectedRevision: 1,
+          source: "app.activeImage:clear(Color(99,88,77))",
+        },
+      },
+    });
+    assert.equal(result.isError, false, result.content[0].text);
+    assert.equal(result.structuredContent.revision, 2);
+    assert.equal(result.structuredContent.sourceRect.width, 256);
+    assert.deepEqual(
+      result.content
+        .filter((c) => c.type === "image")
+        .map((c) => Buffer.from(c.data, "base64").readUInt32BE(16)),
+      [2048, 2048, 320],
+    );
+    assert.equal((await a.getStatus()).revision, 2);
+    await assert.rejects(a.executeOperation({ action: "undo", steps: 1 }), /another author/);
+    await assert.rejects(b.runLua({ source: "while true do end" }), /time or memory/);
+    assert.equal((await a.getStatus()).revision, 2);
   },
 );

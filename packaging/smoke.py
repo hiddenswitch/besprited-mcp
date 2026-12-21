@@ -59,6 +59,10 @@ with tempfile.TemporaryDirectory() as folder:
         for page in ("/bridge.js", "/besprited.html", "/besprited.wasm", "/besprited.data"):
             with urllib.request.urlopen(editor["backend"] + page, timeout=10) as response:
                 assert response.status == 200 and response.read(32), page
+        draw = call(9, "lua", source="print(_VERSION); app.activeImage:drawPixel(0,0,Color(1,2,3))", save=True)
+        assert draw["structuredContent"]["stdout"] == "Lua 5.4"
+        assert draw["structuredContent"]["saved"] == 2
+        assert draw["structuredContent"]["changedPixels"] == 1
         proc.stdin.close()
         assert proc.wait(timeout=15) == 0
     assert (root / "art/test.aseprite").stat().st_size > 128

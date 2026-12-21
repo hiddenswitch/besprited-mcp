@@ -416,3 +416,79 @@ promise and keep the editor open. Cancel cannot retract an exported edit.
 Run `npm run test:workspace` with `BESPRITED_ROOT`, `BESPRITED_WORKER` and
 `BESPRITED_DIR` pointing to the matching service, worker and verified web
 directory. The test uses two private documents and real Chromium input.
+
+## Lua drawing in Workshop (v0.6.0)
+
+Use `besprited_create` or `besprited_open` and read `besprited_status`.
+Call `besprited_lua` with the current revision. For example, on a new
+32 × 32 RGB document send these arguments.
+
+```json
+{
+  "expectedRevision": 0,
+  "frame": 0,
+  "layer": 0,
+  "params": {"label": "outline"},
+  "source": "local im = app.activeImage\nfor x = 5, 26 do im:drawPixel(x, 9, Color(39, 34, 65)) end\nprint(app.params.label)",
+  "save": false
+}
+```
+
+1. Inspect the first image (composite) and second image (magenta change
+   mask over dimmed context). Both are nearest-neighbor **8×**. Check
+   `structuredContent.stdout`, `revision`, `changedPixels`, `bounds` and
+   `sourceRect` in native pixels. A hidden layer or another frame may
+   change without affecting the reviewed frame.
+2. For the next call pass the returned revision as `expectedRevision`.
+   Change coordinates in native pixels. MCP layers and frames start at zero.
+   Lua frames and layer lists start at one. For cropped cels subtract
+   `app.activeCel.position` from canvas coordinates before drawing.
+   If the revision is stale, capture again before deciding how to proceed.
+3. Use `besprited_paint` for explicit pixels or batches. For shared sprites
+   up to 128 × 128, ordinary paint, capture, save, undo and redo responses
+   keep the original PNG first and append an 8× view. New shared tabs at
+   these dimensions start at 8× in minimal and full mode. Returning to
+   a tab preserves the user's camera.
+4. Lua commits one undoable transaction per changed call. Empty scripts
+   that only inspect or print leave the revision alone. Use `save: true`,
+   `app.activeSprite:saveAs()` or `besprited_save` to export. If export
+   fails after commit, retry only the save. Direct paint retains its usual
+   automatic save behavior.
+
+For dimensions above 256 pixels, Lua returns a crop up to 256 × 256 around
+the upper-left changed bounds plus a 1× overview. Use
+`besprited_capture_region` for additional 8× views. The reviewed frame must
+exist before the script. Review newly appended frames on the next call.
+
+### Drawing API and runtime
+
+The document service runs Lua 5.4 with a drawing subset of the Aseprite API.
+The named sprite is `app.activeSprite`. A new `Sprite(w,h,mode)` is scratch
+space. Assign a scratch image to a live cel to publish it. Supported operations include
+
+- `app.activeLayer`, `activeFrame`, `activeCel`, `activeImage`, `params`
+  (string values), `pixelColor.rgba` and channel accessors, `app.transaction`,
+  `print`, `Point`, `Rectangle`, `Color`, `ColorMode.RGB` and `ColorMode.INDEXED`.
+- `Image`, `drawPixel`, `getPixel`, `pixels`, `clear`, `clone`, `shrinkBounds`,
+  `drawImage` and normal-blend `drawSprite`. Use exact indices on indexed
+  sprites. RGBA integers use AABBGGRR packing.
+- `newLayer(group)`, `newGroup(parent)`, `layer:cel(frame)`, `newCel`,
+  append-only `newFrame` and `newEmptyFrame`, frame durations in seconds,
+  `newTag`, `Palette(size)`, `setColor`, `getColor` and `setPalette`.
+  Allocate palette slots before addressing them. Existing tag repeat
+  counts and group opacity cannot be changed.
+- Image exports and sprite saves to alternate names return inline PNGs
+  (up to four, each at most 65,536 pixels). No arbitrary filesystem access,
+  module loading, GUI commands or external tools. Unsupported Lua object
+  fields can be ordinary temporary table fields and will not persist.
+
+Install the matching runtime and web assets together. The container includes
+`liblua5.4-0`. Install that package alongside Python on standalone Linux
+servers. Grant remote script clients `read`, `edit`, `script` and optionally
+`export`. Managed MCP tickets already have these rights. Browser widget
+grants exclude scripting. Use fresh services for the new version and keep
+tenant isolation in place. Source is limited to 64 KiB, stdout to 16 KiB,
+snapshot and edited cel pixels to 4,194,304 each, and the encoded transaction
+to 1.9 MB. The disposable process has a 512 MiB address-space cap, four
+CPU seconds and seven wall seconds. Only native edit commands enter the
+journal. Clients replay them without executing scripts.

@@ -798,6 +798,7 @@ export type DocumentIntent =
       expectedRevision?: number;
     }
   | { action: "undo" | "redo" | "status" }
+  | { action: "lua"; source: string; expectedRevision: number; layer?: number; frame?: number; params?: Record<string, string> }
   | ({ action: "save" } & ReadRevision)
   | ({ action: "inspect"; query: Record<string, unknown> } & ReadRevision)
   | ({ action: "render"; frame: number } & ReadRevision);

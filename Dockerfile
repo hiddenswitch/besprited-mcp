@@ -11,7 +11,7 @@ FROM ubuntu:26.04
 LABEL org.opencontainers.image.source="https://github.com/hiddenswitch/besprited-mcp" \
       org.opencontainers.image.description="Besprited MCP with local shared documents and browser editing"
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl libatomic1 python3-websockets libarchive13t64 libjpeg-turbo8 libgif7 libpng16-16t64 \
+    ca-certificates curl libatomic1 liblua5.4-0 python3-websockets libarchive13t64 libjpeg-turbo8 libgif7 libpng16-16t64 \
     libwebpmux3 libwebpdemux2 libfreetype6 libssl3t64 libsdl3-image0 libpixman-1-0 libtinyxml2-11 \
     && rm -rf /var/lib/apt/lists/*
 COPY packaging/runtime.lock /opt/runtime.lock

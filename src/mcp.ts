@@ -1,5 +1,6 @@
 import { tracedTool } from "./telemetry";
 import { DocumentPixelConflict } from "./browser";
+import { luaTool, luaResult, smallReview, type LuaReply, type LuaRequest } from "./lua";
 import { z } from "zod";
 import { PatchReviews, reviewOptions } from "./preview";
 import fs from "node:fs";
@@ -89,6 +90,7 @@ export interface BespritedMcpBackend {
   createFile?(filePath: string, width: number, height: number): Promise<Record<string, unknown>>;
   frontend?(screen: string, action: "show" | "close" | "disconnect", readOnly: boolean): Promise<Record<string, unknown>>;
   openBrowser?(launch: boolean, readOnly: boolean): Promise<Record<string, unknown>>;
+  runLua?(request: LuaRequest): Promise<LuaReply>;
   connectWidget?(options?: { readOnly?: boolean }): Promise<BespritedWidgetGrant>;
   reviews?: ReviewOperations;
   copyRegion?(options: RegionCopyRequest): Promise<{
@@ -117,6 +119,7 @@ const DEFAULT_INSTRUCTIONS = [
   "1. Prefer non-mutating document inspection tools before editing: besprited_list_layers, besprited_capture_region (defaults to 8x nearest-neighbor zoom so pixel defects are clearly visible; coordinates stay native 1x), besprited_review_notes, besprited_probe_pixels, besprited_audit_outlines, besprited_inspect_fills, and besprited_validate_groups.",
   "2. Use besprited_snapshot, besprited_preview_patch, and besprited_compare to preview alternatives in memory and verify exact changed pixel counts and per-layer changed bounds.",
   "3. Apply focused 1x1 native-grid edits with besprited_paint (supports single layer/layerPath or multi-layer batches in a single undo step, plus expectedRevision stale-revision guard).",
+  "Use besprited_lua for scripted steps. Inspect the 8x composite and diff after each step. Use 1x coordinates and pass the returned revision as expectedRevision for the next step.",
   "4. Revert cleanly with besprited_undo (and restore with besprited_redo). besprited_capture returns a shared document composite or the legacy editor viewport.",
   "5. Read besprited://guides/drawing for Derek Yu pixel-art critique rules and besprited://guides/dimetric for 2:1 dimetric construction.",
 ].join("\n");
@@ -894,7 +897,7 @@ export class BespritedMcpServer {
     this.backend = options.backend;
     this.reviews = this.backend.reviews ?? new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
-    this.version = options.version ?? "0.5.0";
+    this.version = options.version ?? "0.6.0";
     this.captureMirrorPath = options.captureMirrorPath;
   }
 
@@ -968,6 +971,7 @@ export class BespritedMcpServer {
               ...(this.backend.createFile ? [createTool] : []),
               ...(this.backend.frontend ? [frontendTool] : []),
               ...(this.backend.openBrowser ? [browserTool] : []),
+              ...(this.backend.runLua ? [luaTool] : []),
               ...(this.backend.connectWidget ? [widgetTool] : []),
             ],
           },
@@ -980,7 +984,7 @@ export class BespritedMcpServer {
           req.params?.arguments && typeof req.params.arguments === "object"
             ? (req.params.arguments as Record<string, unknown>)
             : {};
-        const known = [...TOOL_DESCRIPTORS, copyTool, createTool, frontendTool, browserTool, widgetTool]
+        const known = [...TOOL_DESCRIPTORS, copyTool, createTool, frontendTool, browserTool, widgetTool, luaTool]
           .some(t => t.name === toolName);
         const toolResult = await tracedTool(known ? toolName.slice("besprited_".length) : "unknown",
           req.params?._meta, () => this.executeTool(toolName, rawArgs));
@@ -1919,6 +1923,8 @@ export class BespritedMcpServer {
           content: [{ type: "text", text: (args.readOnly ? "Private read-only link: " : "Private edit link: ") + result.joinUrl }],
         };
       }
+      if (toolName === luaTool.name && this.backend.runLua)
+        return await luaResult(args, (request) => this.backend.runLua!(request));
       if (toolName === widgetTool.name && this.backend.connectWidget) {
         if (args.readOnly !== undefined && typeof args.readOnly !== "boolean")
           throw new Error("Expected boolean readOnly");
@@ -2080,6 +2086,7 @@ export class BespritedMcpServer {
             data: result.png,
             mimeType: "image/png",
           },
+          ...(result.data?.document ? smallReview(result.png) : []),
           {
             type: "text",
             text: (review ? JSON.stringify(review.verification) + "\n" : "") + summaryByAction[

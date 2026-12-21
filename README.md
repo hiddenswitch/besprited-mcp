@@ -578,3 +578,68 @@ changes the theme mid-session. Omit the parameter to retain the existing
 preference and default behavior. Native sprite zoom stays independent of
 the UI. At 8× each sprite pixel covers eight backing pixels per axis,
 including on Retina displays. Do not scale the iframe with CSS.
+
+## Atomic image import (v0.7.2)
+
+Open or create a shared document and pass the current revision from
+`besprited_status` to `besprited_import_layer`. For example, to add a
+reference on frame zero, send these arguments.
+
+```json
+{
+  "filePath": "/art/reference.png",
+  "createLayer": true,
+  "layerName": "Reference",
+  "frame": 0,
+  "x": 12,
+  "y": 8,
+  "visible": true,
+  "opacity": 160,
+  "expectedRevision": 3,
+  "save": true
+}
+```
+
+To blend a single half-transparent red pixel over an existing layer, use
+
+```json
+{
+  "rgbaBase64": "/wAAgA==",
+  "width": 1,
+  "height": 1,
+  "layerPath": "Reference",
+  "mode": "overlay",
+  "x": 12,
+  "y": 8,
+  "expectedRevision": 4
+}
+```
+
+- Choose exactly one input. `filePath` is a regular .png or .rgba file
+  accessible to the MCP process, including mounted paths in a container.
+  `pngBase64` accepts a PNG payload or data URL. `rgbaBase64` and .rgba
+  files require width and height and use tightly packed, straight-alpha
+  RGBA8 rows from top left. The client decodes the image locally. Only
+  the compressed pixel plane and edit settings go to the server. Lua's
+  access is unchanged. Mount only intended input files in the MCP sandbox.
+- Without a target, create a new top-level layer. The name defaults to
+  the file stem or Imported. To edit an existing layer specify its zero-based
+  `layer` or exact, unique `layerPath`. Omit `layerName` for existing targets.
+  Locked, background, group and linked-cel targets are rejected.
+- Coordinates are signed, native sprite pixels. Frame, x and y default to
+  zero. Replace (the default) replaces the entire selected cel including its
+  position. Overlay uses normal source-over blending and preserves pixels
+  outside the source. Off-canvas portions are retained. Visibility and
+  opacity (0–255) affect the whole layer across frames. Omitted properties
+  stay unchanged. Indexed imports require exact post-blend palette colors
+  and use the transparent slot for clear pixels.
+- One successful call creates one undoable journal revision, even when
+  creating a layer. Check the returned layer, revision and 8× composite
+  and diff. Hidden edits can have zero visible differences. The optional
+  `save: true` exports that revision. Otherwise use `besprited_save` when
+  ready. If export alone fails, retry only the save.
+- The input file limit is 24 MiB. Source, resulting cel and canvas are each
+  limited to 4,194,304 pixels. Install matching v0.7.2 server, native worker
+  and web assets before importing. Older viewers cannot replay the new
+  transaction. Allow 24 MiB request messages and large render/history
+  responses through any WebSocket proxy.

@@ -1,3 +1,4 @@
+import { prepareImport, type ImportReply } from "./import-layer";
 import type { LuaReply } from "./lua";
 import { requestTrace } from "./telemetry";
 import { copySharedRegion, openDocumentTransport, type DocumentEndpoint, networkOperations } from "./browser";
@@ -18,6 +19,32 @@ export async function createDocumentBackend(
   const initial = await rpc.ready;
   revision = initial.revision;
   return {
+    importLayer: initial.rights.includes("edit") ? async (request) => {
+      const base = revision;
+      if (request.save && !initial.rights.includes("export")) throw Error("Export denied");
+      // Capture the target and revision before opening the file. Only pixels
+      // and layer properties travel to the document service.
+      const image = await prepareImport(request);
+      const reply = await rpc.request({
+        action: "import-layer", ...image, expectedRevision: request.expectedRevision ?? base,
+      }, base) as ImportReply & { duplicate?: boolean };
+      if (reply.duplicate)
+        throw Error("Image already committed at revision " + reply.revision + ". Capture again without reimporting.");
+      const { revision: committed, baseRevision, frame, width, height, before, after, layer, layerName } = reply;
+      const result: ImportReply = {
+        document: endpoint.document, revision: committed, baseRevision, frame, width, height, before, after,
+        layer, layerName, importWidth: image.width, importHeight: image.height, x: image.x, y: image.y,
+        mode: image.mode, created: image.createLayer,
+      };
+      if (request.save) {
+        try {
+          result.saved = (await rpc.request({ action: "save", expectedRevision: committed }, revision)).saved;
+        } catch (err) {
+          result.saveError = "Image committed at revision " + committed + ". Retry save only. " + String(err);
+        }
+      }
+      return result;
+    } : undefined,
     runLua: initial.rights.includes("script") ? async ({ save, expectedRevision, ...args }) => {
       if (save && !initial.rights.includes("export")) throw Error("Export denied");
       const result = await rpc.request({

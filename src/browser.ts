@@ -774,6 +774,12 @@ export class DocumentUndoConflict extends DocumentPixelConflict {
 type ReadRevision = { expectedRevision?: number; minimumRevision?: number };
 
 export type DocumentIntent =
+  | {
+      action: "import-layer"; expectedRevision: number; width: number; height: number;
+      zrgba: string; frame: number; x: number; y: number; mode: "overlay" | "replace";
+      layer?: number; layerPath?: string; createLayer: boolean; layerName?: string;
+      visible?: boolean; opacity?: number;
+    }
   | { action: "history"; cursor: number; end: number }
   | { action: "recover-stroke"; draftBase: number; frame: number; pixels: DocumentPixel[];
       native: true; expectedRevision: number }

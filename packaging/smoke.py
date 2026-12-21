@@ -63,6 +63,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert draw["structuredContent"]["stdout"] == "Lua 5.4"
         assert draw["structuredContent"]["saved"] == 2
         assert draw["structuredContent"]["changedPixels"] == 1
+        imported = call(10, "import_layer", rgbaBase64="AQID/w==", width=1, height=1,
+                        x=2, y=2, expectedRevision=2, save=True)
+        assert imported["structuredContent"]["saved"] == 3
+        assert imported["structuredContent"]["layer"] == 1
+        assert imported["structuredContent"]["changedPixels"] == 1
         proc.stdin.close()
         assert proc.wait(timeout=15) == 0
     assert (root / "art/test.aseprite").stat().st_size > 128

@@ -1,3 +1,4 @@
+import type { ImportReply } from "./import-layer";
 import { z } from "zod";
 import {
   buildDiffMask1x,
@@ -56,12 +57,16 @@ export function smallReview(png: string) {
 }
 
 export async function luaResult(args: unknown, run: (request: LuaRequest) => Promise<LuaReply>) {
-  const { before, after, exports, ...meta } = await run(input.parse(args));
+  return imageReview(await run(input.parse(args)));
+}
+
+export function imageReview(result: LuaReply | ImportReply) {
+  const { before, after, exports = [], ...meta }: (LuaReply | ImportReply) & { exports?: string[] } = result;
   const { width, height } = meta;
   const a = Buffer.from(before, "base64"),
     b = Buffer.from(after, "base64");
   if (a.length !== width * height * 4 || b.length !== a.length)
-    throw Error("Invalid Lua capture at revision " + meta.revision);
+    throw Error("Invalid document capture at revision " + meta.revision);
   const { diffRgba, changedPixels } = buildDiffMask1x(a, b, width, height);
   let left = width,
     top = height,

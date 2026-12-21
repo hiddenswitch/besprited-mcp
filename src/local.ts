@@ -183,6 +183,11 @@ export function localBackend(web = process.env.BESPRITED_DIR): BespritedMcpBacke
       }
       return { joinUrl, launchRequested, backend: origin, document: t.document };
     },
+    async importLayer(request) {
+      const { peer } = target();
+      if (!peer.importLayer) throw Error("Import requires edit permission");
+      return peer.importLayer(request);
+    },
     async runLua(request) {
       const { peer } = target();
       if (!peer.runLua) throw Error("Lua requires a v0.6 runtime and script permission");

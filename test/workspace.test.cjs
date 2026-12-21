@@ -562,3 +562,174 @@ test("native theme scale and 8x sprite pitch are independent", { timeout: 110000
     await page.close();
   }
 });
+
+test(
+  "atomic file and inline layer imports replay in a live read-only widget",
+  { timeout: 65000 },
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || process.cwd(), "import-"));
+    process.env.BESPRITED_STATE_DIR = path.join(dir, "state");
+    process.env.BESPRITED_IDLE_SECONDS = "15";
+    const backend = localBackend();
+    t.after(() => backend.close());
+    const { BespritedMcpServer, createDocumentBackend } = require("../dist");
+    const mcp = new BespritedMcpServer({ backend });
+    const { PNG } = require("pngjs");
+    const source = path.join(dir, "ref.png");
+    const patch = Buffer.from([7, 113, 249, 255, 0, 0, 0, 0]);
+    const png = PNG.sync.write({ width: 2, height: 1, data: patch });
+    fs.writeFileSync(source, png);
+    const doc = path.join(dir, "Target.aseprite");
+    await backend.createFile(doc, 32, 32);
+    const grant = await backend.connectWidget({ readOnly: true });
+    const ep = {
+      url: grant.backend.replace("http", "ws") + grant.wsPath,
+      document: grant.document,
+      token: grant.token,
+    };
+    const peer = await createDocumentBackend(ep);
+    assert.equal(peer.importLayer, undefined);
+    await peer.close();
+    const server = await serveWorkspace(t, "compact");
+    const browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM || "/usr/bin/google-chrome",
+      args: ["--use-angle=swiftshader", "--enable-webgl"],
+    });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 510, height: 560 } });
+    page.setDefaultTimeout(7000);
+    await page.goto("http://127.0.0.1:" + server.address().port);
+    await page.evaluate(async (ep) => {
+      window.frame = document.querySelector("iframe");
+      window.errors = [];
+      window.ws = await exports.connectSharedWorkspaceIframe(frame, ep, {
+        name: "Target.aseprite",
+        onError: (e) => errors.push(e.message),
+      });
+      window.wasm = frame.contentWindow.Module;
+    }, ep);
+    const { result: list } = await mcp.handlePayload({
+      jsonrpc: "2.0",
+      method: "tools/list",
+      id: 1,
+      params: {},
+    });
+    assert.ok(list.tools.some((t) => t.name === "besprited_import_layer"));
+    const call = async (args, fail = false) => {
+      const { result } = await mcp.handlePayload({
+        jsonrpc: "2.0",
+        method: "tools/call",
+        id: 2,
+        params: {
+          name: "besprited_import_layer",
+          arguments: args,
+          _meta: { returnOtelSpans: true },
+        },
+      });
+      assert.equal(result.isError, fail, result.content[0].text);
+      return result;
+    };
+    const check = async (rev, present) => {
+      await page.waitForFunction((r) => ws.listDocumentTabs()[0].revision === r, rev);
+      await page.waitForTimeout(250);
+      const p = PNG.sync.read(await page.screenshot());
+      assert.equal(p.data.includes(patch.subarray(0, 4)), present);
+    };
+    const first = await call({
+      filePath: source,
+      x: 4,
+      y: 6,
+      layerName: "Reference",
+      createLayer: true,
+      expectedRevision: 0,
+      save: true,
+    });
+    assert.equal(first.structuredContent.layer, 1);
+    assert.equal(first.structuredContent.saved, 1);
+    assert.deepEqual(first.structuredContent.bounds, { x: 4, y: 6, width: 1, height: 1 });
+    const imgs = first.content
+      .filter((x) => x.type === "image")
+      .map((x) => PNG.sync.read(Buffer.from(x.data, "base64")));
+    assert.equal(imgs[0].width, 256);
+    assert.equal(imgs[1].data.readUInt32BE((48 * 256 + 32) * 4), 0xff00dcff);
+    const spans = first._meta.otelSpans;
+    assert.ok(spans.some((s) => s.name === "besprited.document.import-layer"));
+    assert.ok(!JSON.stringify(spans).includes(source));
+    await check(1, true);
+    const inline = {
+      pngBase64: png.toString("base64"),
+      layerPath: "Reference",
+      mode: "replace",
+      x: 9,
+      y: 11,
+    };
+    for (const args of [
+      { ...inline, expectedRevision: 0 },
+      { ...inline, frame: 1 },
+      { ...inline, createLayer: true },
+      { ...inline, layer: 0 },
+      { ...inline, filePath: source },
+      { pngBase64: "bad" },
+      { filePath: doc },
+      { width: 2, height: 1, rgbaBase64: "AAAAAA==" },
+    ])
+      await call(args, true);
+    assert.equal((await backend.getStatus()).revision, 1);
+    await call({ ...inline, expectedRevision: 1, visible: false, opacity: 140 });
+    await check(2, false);
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await check(3, true);
+    await backend.runLua({
+      source:
+        "local l=app.activeSprite.layers[2]; assert(l.isVisible and l.opacity==255 and l:cel(1).position.x==4)",
+    });
+    const red = Buffer.from([255, 0, 0, 128]);
+    await call({
+      layer: 1,
+      rgbaBase64: red.toString("base64"),
+      width: 1,
+      height: 1,
+      x: 4,
+      y: 6,
+      mode: "overlay",
+      expectedRevision: 3,
+    });
+    await check(4, false);
+    await backend.runLua({
+      source:
+        "local p=app.activeSprite.layers[2]:cel(1).image:getPixel(0,0); assert(app.pixelColor.rgbaR(p)>100 and app.pixelColor.rgbaB(p)>100 and app.pixelColor.rgbaA(p)==255)",
+    });
+    await page.evaluate(async () => {
+      window.replay = await ws.startReplay({ autoplay: false });
+      await replay.seek(1);
+    });
+    await check(4, true);
+    await page.evaluate(() => replay.stop());
+    await check(4, false);
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await backend.executeOperation({ action: "undo", steps: 1 });
+    await check(6, false);
+    await backend.runLua({ source: "assert(#app.activeSprite.layers==1)" });
+    await backend.executeOperation({ action: "redo", steps: 1 });
+    await check(7, true);
+    // A high-entropy image crosses the old 2 MiB transport limit. Keep the
+    // canvas small to measure import independently of large response images.
+    const rawFile = path.join(dir, "noise.rgba");
+    const noise = require("node:crypto").randomBytes(1024 * 1024 * 4);
+    patch.copy(noise, 0, 0, 4);
+    fs.writeFileSync(rawFile, noise);
+    const large = await call({
+      filePath: rawFile,
+      width: 1024,
+      height: 1024,
+      layer: 1,
+      save: true,
+      expectedRevision: 7,
+    });
+    assert.equal(large.structuredContent.saved, 8);
+    await check(8, true);
+    assert.deepEqual(await page.evaluate(() => errors), []);
+    assert.ok(await page.evaluate(() => wasm === frame.contentWindow.Module));
+    await page.evaluate(() => ws.close());
+  },
+);

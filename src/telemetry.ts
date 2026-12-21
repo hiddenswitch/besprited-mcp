@@ -49,7 +49,7 @@ function attributes(fields: Fields) {
   }));
 }
 const childName =
-  /^besprited\.(document\.(acquire|join|status|layers|receipt|paint|structure|lua|discard|undo|redo|recover|recover-stroke|inspect|render|save|unknown)|worker\.(S1|lua-state|layers|inspect|render-rgba|save|paint|ping|unknown)|gateway\.control)$/;
+  /^besprited\.(document\.(acquire|join|status|layers|receipt|paint|structure|lua|import-layer|discard|undo|redo|recover|recover-stroke|inspect|render|save|unknown)|worker\.(S1|lua-state|layers|inspect|render-rgba|save|paint|ping|unknown)|gateway\.control)$/;
 export async function tracedTool(
   tool: string,
   metadata: unknown,

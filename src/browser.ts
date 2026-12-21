@@ -17,9 +17,11 @@ export interface BespritedSaveOutcome {
 }
 
 export interface ConnectBespritedIframeOptions {
+  chrome?: WorkspaceChrome;
   onDocumentIntent?: (
     intent: DocumentIntent | { action: "unsupported" },
     rejectStroke: () => void,
+    slot?: number,
   ) => void;
   initial: ArrayBuffer;
   origin?: string;
@@ -273,7 +275,7 @@ export function connectBespritedIframe(
     if (!data || typeof data !== "object") return;
 
     if (data.type === "document-intent" && options.onDocumentIntent) {
-      options.onDocumentIntent(data.intent, () => port.postMessage({ type: "stroke-rejected" }));
+      options.onDocumentIntent(data.intent, () => port.postMessage({ type: "stroke-rejected" }), data.slot);
       return;
     }
     if (data.type === "ready") {
@@ -284,7 +286,11 @@ export function connectBespritedIframe(
       binaryCommits = !!options.onDocumentIntent && data.binaryCommits === true;
       paintV4 = !options.onDocumentIntent && data.paintV4 === true;
       const bytes = options.initial.slice(0);
-      port.postMessage({ type: "open", bytes, ...(options.onDocumentIntent ? { shared: true } : {}) }, [bytes]);
+      port.postMessage({
+        type: "open", bytes,
+        ...(options.onDocumentIntent ? { shared: true } : {}),
+        ...(options.chrome ? { chrome: options.chrome } : {}),
+      }, [bytes]);
       isReady = true;
       options.onReady?.();
       resolveReady();
@@ -771,6 +777,7 @@ export type DocumentIntent =
   | { action: "recover-stroke"; draftBase: number; frame: number; pixels: DocumentPixel[];
       native: true; expectedRevision: number }
   | { action: "recover"; direction: "undo" | "redo"; expectedRevision: number }
+  | { action: "discard"; expectedRevision: number; expectedSaved: number }
   | { action: "receipt"; op: string }
   | Extract<EditorAction, { action: "structure" }>
   | {
@@ -1811,5 +1818,376 @@ export async function connectDocumentIframe(
         rawBase64: result.rawBytes ? await arrayBufferToPngBase64(result.rawBytes) : undefined,
       };
     },
+  };
+}
+
+export type WorkspaceChrome = "minimal" | "full";
+export interface WorkspaceTab {
+  document: string;
+  name: string;
+  revision: number;
+  saved: number;
+  writable: boolean;
+  active: boolean;
+}
+export interface WorkspaceSave {
+  document: string;
+  name: string;
+  revision: number;
+  saved: number;
+  trigger: "editor" | "host";
+}
+export interface WorkspaceOptions {
+  name?: string;
+  chrome?: WorkspaceChrome;
+  onError?: (error: Error, document: string) => void;
+  onDocumentSaved?: (event: WorkspaceSave) => void;
+  onSave?: (event: WorkspaceSave) => void;
+  onActiveDocumentChange?: (tab: WorkspaceTab) => void;
+  onTabCloseRequest?: (document: string) => void;
+  onTabMenu?: (document: string) => void;
+}
+
+// A single native window owns the view for each mounted document. Only the
+// selected document can consume the shared native operation slot. Socket
+// callbacks never await that slot: a submission may itself be waiting for
+// the reply immediately following the commit on the same socket.
+export async function connectSharedWorkspaceIframe(
+  iframe: HTMLIFrameElement,
+  endpoint: DocumentEndpoint,
+  options: WorkspaceOptions = {},
+) {
+  type Tab = {
+    slot: number;
+    document: string;
+    name: string;
+    url: string;
+    transport: ReturnType<typeof openDocumentTransport>;
+    rights: string[];
+    online: boolean;
+    mounted: boolean;
+    bytes?: ArrayBuffer;
+    revision: number;
+    rendered: number;
+    saved: number;
+    changes: DocumentCommit[];
+    strokes: Map<string, number | undefined>;
+    failed?: Error;
+  };
+  const tabs = new Map<string, Tab>();
+  let selected: Tab;
+  let editor: BespritedIframeConnection;
+  let closed = false;
+  let switching = false;
+  let chrome: WorkspaceChrome =
+    options.chrome ??
+    (new URL(iframe.src, location.href).searchParams.get("chrome") === "minimal"
+      ? "minimal"
+      : "full");
+  let queue = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const result = queue.then(() => {
+      if (closed) throw Error("Workspace closed");
+      return fn();
+    });
+    queue = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  };
+  const report = (error: Error, tab: Tab) => options.onError?.(error, tab.document);
+  const describe = (tab: Tab): WorkspaceTab => ({
+    document: tab.document,
+    name: tab.name,
+    active: selected === tab,
+    revision: tab.revision,
+    saved: tab.saved,
+    writable: tab.rights.includes("edit"),
+  });
+  const listDocumentTabs = () => Array.from(tabs.values(), describe);
+  const syncTabs = () => {
+    const win = iframe.contentWindow as
+      | (Window & { bespritedSetTabs?: (tabs: object[], id: string) => boolean })
+      | null;
+    if (
+      !win?.bespritedSetTabs?.(
+        listDocumentTabs().map((t) => ({ ...t, id: t.document })),
+        selected.document,
+      )
+    )
+      throw Error("Expected a same-origin Besprited workspace bundle");
+  };
+  function updateInput() {
+    iframe.inert = closed || switching || !selected?.online || !!selected.failed;
+  }
+  const command = (params: object) =>
+    editor.executeOperation({ action: "workspace", ...params } as unknown as EditorCommand);
+  async function drain(tab: Tab) {
+    if (selected !== tab || !tab.mounted || closed) return;
+    if (tab.failed) throw tab.failed;
+    try {
+      const batch = tab.changes;
+      tab.changes = [];
+      for (const change of batch) {
+        if (closed) return;
+        if (change.revision !== tab.rendered + 1) throw Error("Missing workspace revision");
+        await withActiveDocument(editor, {
+          action: "apply-commit",
+          body: change.body,
+          [verifiedBytes]: change[verifiedBytes],
+        } as unknown as EditorCommand);
+        tab.rendered = change.revision;
+        editor.setRevision(tab.rendered);
+      }
+    } catch (error) {
+      tab.failed = error as Error;
+      updateInput();
+      throw error;
+    }
+  }
+  async function join(ep: DocumentEndpoint, name?: string) {
+    if (
+      tabs.size >= 512 ||
+      !ep.document ||
+      (!name?.trim() && ep.document.length > 1024) ||
+      (name && name.length > 1024)
+    )
+      throw Error("Invalid workspace tab");
+    const tab: Tab = {
+      slot: tabs.size,
+      name: name?.trim() || ep.document,
+      document: ep.document,
+      url: ep.url,
+      rendered: 0,
+      revision: 0,
+      saved: 0,
+      rights: [],
+      online: false,
+      mounted: false,
+      changes: [],
+      strokes: new Map(),
+      transport: openDocumentTransport(
+        {
+          ...ep,
+          onProgress(p) {
+            tab.saved = p.saved;
+            tab.revision = p.revision;
+            ep.onProgress?.(p);
+          },
+          onConnection(state, terminal) {
+            tab.online = state === "online";
+            if (selected === tab) updateInput();
+            ep.onConnection?.(state, terminal);
+          },
+        },
+        (change) => {
+          tab.changes.push(change);
+          tab.revision = change.revision;
+          if (tab === selected) void serial(() => drain(tab)).catch((e) => report(e, tab));
+        },
+        (error) => {
+          tab.failed = error;
+          updateInput();
+          report(error, tab);
+        },
+      ),
+    };
+    try {
+      const initial = await tab.transport.ready;
+      if (closed) throw Error("Workspace closed");
+      tab.changes = initial.changes.concat(tab.changes);
+      tab.rights = initial.rights;
+      tab.bytes = initial.bytes;
+      tab.rendered = initial.snapshotRevision;
+      tab.revision = Math.max(initial.revision, tab.revision);
+      tabs.set(tab.document, tab);
+      return tab;
+    } catch (error) {
+      tab.transport.close();
+      throw error;
+    }
+  }
+  async function activate(tab: Tab) {
+    if (tab.failed) throw tab.failed;
+    switching = true;
+    updateInput();
+    try {
+      if (!editor) {
+        selected = tab;
+        editor = connectBespritedIframe(iframe, {
+          initial: tab.bytes!,
+          chrome,
+          onDocumentIntent: handleIntent,
+          onOpenFailed: (message) => {
+            tab.failed = Error(message);
+            updateInput();
+          },
+        });
+        await duringStartup(() => withActiveDocument(editor, { action: "list-layers" }));
+        // Older bundles ignore the initial chrome flag. Verify support
+        // before making the iframe interactive.
+        await changeChrome(chrome);
+      } else if (selected !== tab) {
+        await command({ slot: tab.slot, bytes: tab.bytes });
+        selected = tab;
+      }
+      tab.bytes = undefined;
+      tab.mounted = true;
+      editor.setRevision(tab.rendered);
+      syncTabs();
+      await drain(tab);
+    } finally {
+      switching = false;
+      updateInput();
+    }
+    options.onActiveDocumentChange?.(describe(tab));
+  }
+  const activateDocumentTab = (document: string) =>
+    serial(async () => {
+      const tab = tabs.get(document);
+      if (!tab) throw Error("Unknown workspace tab");
+      await activate(tab);
+      return describe(tab);
+    });
+  const openDocumentTab = (
+    ep: DocumentEndpoint,
+    opts: { name?: string; activate?: boolean } = {},
+  ) =>
+    serial(async () => {
+      const existing = tabs.get(ep.document);
+      if (existing && existing.url !== ep.url)
+        throw Error("Document ID already belongs to another backend");
+      const tab = existing ?? (await join(ep, opts.name));
+      if (opts.activate !== false || !selected) await activate(tab);
+      else syncTabs();
+      return describe(tab);
+    });
+  async function changeChrome(mode: WorkspaceChrome) {
+    if (mode !== "minimal" && mode !== "full") throw Error("Invalid workspace chrome");
+    await command({ chrome: mode });
+    chrome = mode;
+  }
+  async function save(tab: Tab, trigger: WorkspaceSave["trigger"]) {
+    if (!tab.rights.includes("export")) throw Error("This document is read only");
+    await drain(tab);
+    const result = await tab.transport.request(
+      { action: "save", expectedRevision: tab.rendered },
+      tab.rendered,
+    );
+    if (result.saved !== result.revision) throw Error("Export not confirmed");
+    const event = {
+      document: tab.document,
+      name: tab.name,
+      revision: result.revision,
+      saved: result.saved,
+      trigger,
+    };
+    tab.saved = result.saved;
+    (options.onDocumentSaved ?? options.onSave)?.(event);
+    return event;
+  }
+  function handleIntent(
+    intent: DocumentIntent | { action: "unsupported" },
+    reject: () => void,
+    slot?: number,
+  ) {
+    const tab = selected;
+    const stroke = intent.action === "paint";
+    if (!tab || chrome === "minimal" || slot !== tab.slot || switching || closed) {
+      if (stroke) reject();
+      return;
+    }
+    const id = makeUuid(),
+      base = tab.rendered;
+    const previous = stroke ? [...tab.strokes.keys()] : [];
+    if (stroke && previous.length >= 64) {
+      reject();
+      report(Error("Shared stroke queue full"), tab);
+      return;
+    }
+    if (stroke) tab.strokes.set(id, undefined);
+    void serial(async () => {
+      if (tab.failed) throw tab.failed;
+      if (tab !== selected || chrome !== "full") throw Error("Active tab changed");
+      if (intent.action === "unsupported") throw Error("Unsupported shared action");
+      if (intent.action === "save") return void (await save(tab, "editor"));
+      if (!tab.rights.includes("edit")) throw Error("This document is read only");
+      const dependencies: [number, string][] = [];
+      for (const op of previous) {
+        const rev = tab.strokes.get(op);
+        if (rev !== undefined && rev > base) dependencies.push([rev, op]);
+      }
+      const reply = await tab.transport.request(
+        intent,
+        base,
+        id,
+        dependencies.length ? dependencies : undefined,
+      );
+      if (stroke) tab.strokes.set(id, reply.revision);
+      await drain(tab);
+    })
+      .catch((e) => {
+        if (stroke) {
+          tab.strokes.delete(id);
+          reject();
+        }
+        report(e, tab);
+      })
+      .finally(() => {
+        if (stroke && !Array.from(tab.strokes.values()).includes(undefined)) tab.strokes.clear();
+      });
+  }
+  const listener = (e: MessageEvent) => {
+    if (
+      e.origin !== location.origin ||
+      e.source !== iframe.contentWindow ||
+      e.data?.type !== "besprited-tab" ||
+      !tabs.has(e.data.id)
+    )
+      return;
+    const { action, id } = e.data;
+    if (action === "select")
+      void activateDocumentTab(id).catch((error) => report(error, tabs.get(id)!));
+    if (action === "close") options.onTabCloseRequest?.(id);
+    if (action === "menu") options.onTabMenu?.(id);
+  };
+  function close() {
+    closed = true;
+    iframe.inert = true;
+    window.removeEventListener("message", listener);
+    for (const tab of tabs.values()) tab.transport.close();
+    editor?.close();
+  }
+  iframe.inert = true;
+  window.addEventListener("message", listener);
+  try {
+    await openDocumentTab(endpoint, { name: options.name });
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return {
+    openDocumentTab,
+    activateDocumentTab,
+    listDocumentTabs,
+    close,
+    setChrome: (mode: WorkspaceChrome) => serial(() => changeChrome(mode)),
+    saveActiveDocument: () => serial(() => save(selected, "host")),
+    revertActiveDocumentToSaved: () =>
+      serial(async () => {
+        const tab = selected;
+        await drain(tab);
+        if (tab.rendered !== tab.saved) {
+          if (!tab.rights.includes("edit")) throw Error("This document is read only");
+          await tab.transport.request(
+            { action: "discard", expectedRevision: tab.rendered, expectedSaved: tab.saved },
+            tab.rendered,
+          );
+          await drain(tab);
+        }
+        await changeChrome("minimal");
+        return describe(tab);
+      }),
   };
 }

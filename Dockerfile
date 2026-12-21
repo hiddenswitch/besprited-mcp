@@ -23,8 +23,8 @@ RUN set -eu; . /opt/runtime.lock; \
     tar xzf /tmp/runtime.tar.gz -C /opt; rm /tmp/runtime.tar.gz; \
     test "$(cat /opt/runtime/REVISION)" = "$REVISION"; \
     if ldd /opt/runtime/bin/besprited-document-server | grep "not found"; then exit 1; fi
-COPY packaging/install-server.sh packaging/server.lock packaging/server.sha256 /opt/packaging/
-RUN sh /opt/packaging/install-server.sh /opt/runtime
+COPY packaging/server.sha256 /opt/packaging/
+RUN cd /opt/runtime/server && sha256sum -c /opt/packaging/server.sha256
 COPY --from=client /usr/local/bin/node /usr/local/bin/node
 COPY --from=client /app/dist /opt/mcp/dist
 COPY --from=client /app/node_modules /opt/mcp/node_modules

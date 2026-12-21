@@ -1,6 +1,6 @@
 {
   "name": "@hiddenswitch/besprited-mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Shared Besprited browser MessageChannel bridge, session broker, Playwright Unix-socket host, and MCP server for live .ase/.aseprite pixel editing",
   "license": "MIT",
   "packageManager": "yarn@4.18.1",
@@ -74,6 +74,7 @@
     "build": "tsc -p tsconfig.json && node scripts/emit-root-subpaths.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:unit": "npm run build && node --test test/unit.test.cjs test/telemetry.test.cjs",
+    "test:workspace": "npm run build && node --test test/workspace.test.cjs",
     "test:live": "npm run build && node --test test/live-browser-mcp.test.cjs",
     "test:watchdog": "npm run build && node --test test/watchdog.test.cjs",
     "test:acceptance": "npm run build && node --test test/art-inspection-acceptance.test.cjs",

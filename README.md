@@ -312,12 +312,10 @@ Use `ensureBespritedRuntimeWebBundle({directory, tarballPath})` from
 The helper verifies the Linux AMD64 archive checksum and embedded revision.
 In offline builds supply the checked archive via `tarballPath` or
 `BESPRITED_RUNTIME_TARBALL` and set `BESPRITED_DIR` to the extracted web directory.
-The helper installs web files only. The worker and web revision in
-`packaging/runtime.lock` predates tracing. Use the Docker image, point
-`BESPRITED_ROOT` to the fork at `packaging/server.lock`, or apply
-`sh packaging/install-server.sh /path/to/unpacked/runtime` during image build.
-The script verifies all three server files against `packaging/server.sha256`.
-Start fresh document services to pick up the Python changes.
+The helper installs web files only. The v0.5 runtime in `packaging/runtime.lock`
+includes the Python service with tracing and draft discard. Use the matching
+runtime or the Docker image. Start fresh document services to pick up the Python
+changes. Never overlay the old v0.4 server on a v0.5 runtime.
 
 ### Trace contract
 
@@ -356,3 +354,65 @@ multiple same-named spans. Use span IDs to reconstruct the tree.
   Fields include document ID, operation, revision, saved revision and pixel
   count where available. Arguments, pixels, PNGs, grants, file paths and
   error messages are excluded.
+
+## One native Workshop workspace (v0.5.0)
+
+Mount a single same-origin, cross-origin-isolated iframe with
+`src="/static/besprited/besprited.html?chrome=minimal"`. Connect after its load
+event. Keep the iframe mounted when changing layout. Reparenting an iframe
+with ordinary DOM removal and insertion reloads it. Move the containing tray
+using CSS or a browser-supported state-preserving move.
+
+```ts
+import { connectSharedWorkspaceIframe } from "@hiddenswitch/besprited-mcp/browser";
+
+// Each endpoint is { url: authenticatedRelayWebSocketUrl, document, token }.
+const workspace = await connectSharedWorkspaceIframe(iframe, firstEndpoint, {
+  name: "Board.aseprite",
+  chrome: "minimal",
+  onActiveDocumentChange: tab => showActiveFile(tab.document, tab.name),
+  onDocumentSaved: event => refreshExport(event.document, event.saved, event.trigger),
+  onError: (error, document) => showDocumentError(document, error),
+});
+await workspace.openDocumentTab(otherEndpoint, {
+  name: "Components.aseprite", activate: false,
+});
+await workspace.activateDocumentTab(otherEndpoint.document);
+const tabs = workspace.listDocumentTabs();
+
+async function edit() { await workspace.setChrome("full"); }
+async function save() {
+  await workspace.saveActiveDocument();
+  await workspace.setChrome("minimal");
+}
+async function cancel() { await workspace.revertActiveDocumentToSaved(); }
+// Call workspace.close() only when disposing the entire workspace.
+```
+
+The options override the query string. Full chrome is the default. Minimal
+mode keeps native tabs, drag panning and wheel zoom. The server grant controls
+write authorization in either mode. A read-only viewer needs a new writable
+grant and connection before editing. For an instant toggle, use a writable
+grant from the outset only for an authorized editor.
+
+Tab IDs are the endpoint document IDs, unique within a workspace. Reopening
+the same document reuses its connection. The native tab strip uses the
+provided names. `activate` defaults to true. Each inactive tab retains its
+verified changes in memory and replays them on selection. The optional
+`onTabCloseRequest` and `onTabMenu` callbacks receive a document ID. The host
+owns dismissal policy. Closing the workspace disconnects its clients.
+
+`onDocumentSaved` (alias `onSave`) runs after an acknowledged export with
+`{document, name, revision, saved, trigger: "editor" | "host"}`. It returns
+metadata only. Obtain file bytes through your authorized project storage.
+A save exports the shared revision, including any peer edits in it. Cancel
+reverses this author's unsaved strokes through the server journal and enters
+minimal mode on success. It preserves the existing file and disjoint peer
+edits. The journal revision advances while `saved` remains the last actual
+export. Pending count alone cannot indicate whether the pixels differ.
+On overlap, structure changes or a stale revision, handle the rejected
+promise and keep the editor open. Cancel cannot retract an exported edit.
+
+Run `npm run test:workspace` with `BESPRITED_ROOT`, `BESPRITED_WORKER` and
+`BESPRITED_DIR` pointing to the matching service, worker and verified web
+directory. The test uses two private documents and real Chromium input.

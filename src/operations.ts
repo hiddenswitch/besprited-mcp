@@ -3,9 +3,9 @@ import { z } from "zod";
 export const BESPRITED_RELEASE_VERSION = "v1.26.12-spellsource.7";
 export const BESPRITED_RELEASE_SHA256 =
   "a5cb8030a1237f3e26fee68feccc4b8d9b5583b442d203d0f995d0745c3b1deb";
-export const BESPRITED_RUNTIME_REVISION = "0efcc45f18d377ad9f447ea587cd156f564fbac0";
+export const BESPRITED_RUNTIME_REVISION = "bf90df00e1ef2be715fc77184b9077123ab211c7";
 export const BESPRITED_RUNTIME_LINUX_AMD64_SHA256 =
-  "a3e43a653a400abc912e664e46dd0f657ee28bbb4331fc6b6e397577488da184";
+  "fa1a1861735dfb069b07fb58086bd21e6fff13ce95152a86714c8bd1d3731ee5";
 export const BESPRITED_BUNDLE_FILES = [
   "besprited.html",
   "besprited.js",

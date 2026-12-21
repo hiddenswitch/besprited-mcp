@@ -774,6 +774,7 @@ export class DocumentUndoConflict extends DocumentPixelConflict {
 type ReadRevision = { expectedRevision?: number; minimumRevision?: number };
 
 export type DocumentIntent =
+  | { action: "history"; cursor: number; end: number }
   | { action: "recover-stroke"; draftBase: number; frame: number; pixels: DocumentPixel[];
       native: true; expectedRevision: number }
   | { action: "recover"; direction: "undo" | "redo"; expectedRevision: number }
@@ -828,6 +829,8 @@ interface DocumentJoin {
   changes: DocumentCommit[];
 }
 interface DocumentReply {
+  checkpoint?: string;
+  changes?: DocumentCommit[];
   rawBase64?: string;
   data?: Record<string, unknown>;
   revision: number;
@@ -1161,6 +1164,7 @@ export function openDocumentTransport(
   connect();
   return {
     ready,
+    verifiedHead: () => ({ revision: cursor, head: chain }),
     request(
       intent: DocumentIntent, base: number, id = makeUuid(), dependencies?: [number, string][],
     ): Promise<DocumentReply> {
@@ -1838,7 +1842,31 @@ export interface WorkspaceSave {
   saved: number;
   trigger: "editor" | "host";
 }
+export interface ReplayOptions {
+  document?: string;
+  fromRevision?: number;
+  toRevision?: number | "head";
+  speed?: number;
+  autoplay?: boolean;
+}
+export interface ReplayState {
+  document: string;
+  state: "playing" | "paused" | "seeking" | "live";
+  revision: number;
+  startRevision: number;
+  endRevision: number;
+  liveRevision: number;
+}
+export interface ReplayHandle {
+  play(): Promise<void>;
+  pause(): Promise<void>;
+  step(delta?: number): Promise<void>;
+  seek(revision: number): Promise<void>;
+  setSpeed(speed: number): Promise<void>;
+  stop(): Promise<void>;
+}
 export interface WorkspaceOptions {
+  onReplayStateChange?: (state: ReplayState) => void;
   name?: string;
   chrome?: WorkspaceChrome;
   onError?: (error: Error, document: string) => void;
@@ -1904,7 +1932,7 @@ export async function connectSharedWorkspaceIframe(
     active: selected === tab,
     revision: tab.revision,
     saved: tab.saved,
-    writable: tab.rights.includes("edit"),
+    writable: playback?.tab !== tab && tab.rights.includes("edit"),
   });
   const listDocumentTabs = () => Array.from(tabs.values(), describe);
   const syncTabs = () => {
@@ -1925,7 +1953,7 @@ export async function connectSharedWorkspaceIframe(
   const command = (params: object) =>
     editor.executeOperation({ action: "workspace", ...params } as unknown as EditorCommand);
   async function drain(tab: Tab) {
-    if (selected !== tab || !tab.mounted || closed) return;
+    if (playback || selected !== tab || !tab.mounted || closed) return;
     if (tab.failed) throw tab.failed;
     try {
       const batch = tab.changes;
@@ -1985,7 +2013,8 @@ export async function connectSharedWorkspaceIframe(
         (change) => {
           tab.changes.push(change);
           tab.revision = change.revision;
-          if (tab === selected) void serial(() => drain(tab)).catch((e) => report(e, tab));
+          if (playback?.tab === tab) announce(playback);
+          else if (tab === selected) void serial(() => drain(tab)).catch((e) => report(e, tab));
         },
         (error) => {
           tab.failed = error;
@@ -2010,6 +2039,7 @@ export async function connectSharedWorkspaceIframe(
     }
   }
   async function activate(tab: Tab) {
+    if (playback) await restore(playback);
     if (tab.failed) throw tab.failed;
     switching = true;
     updateInput();
@@ -2066,10 +2096,11 @@ export async function connectSharedWorkspaceIframe(
     });
   async function changeChrome(mode: WorkspaceChrome) {
     if (mode !== "minimal" && mode !== "full") throw Error("Invalid workspace chrome");
-    await command({ chrome: mode });
+    if (!playback) await command({ chrome: mode });
     chrome = mode;
   }
   async function save(tab: Tab, trigger: WorkspaceSave["trigger"]) {
+    if (playback) throw Error("Stop replay before saving");
     if (!tab.rights.includes("export")) throw Error("This document is read only");
     await drain(tab);
     const result = await tab.transport.request(
@@ -2095,7 +2126,7 @@ export async function connectSharedWorkspaceIframe(
   ) {
     const tab = selected;
     const stroke = intent.action === "paint";
-    if (!tab || chrome === "minimal" || slot !== tab.slot || switching || closed) {
+    if (playback || !tab || chrome === "minimal" || slot !== tab.slot || switching || closed) {
       if (stroke) reject();
       return;
     }
@@ -2110,7 +2141,7 @@ export async function connectSharedWorkspaceIframe(
     if (stroke) tab.strokes.set(id, undefined);
     void serial(async () => {
       if (tab.failed) throw tab.failed;
-      if (tab !== selected || chrome !== "full") throw Error("Active tab changed");
+      if (playback || tab !== selected || chrome !== "full") throw Error("Active tab changed");
       if (intent.action === "unsupported") throw Error("Unsupported shared action");
       if (intent.action === "save") return void (await save(tab, "editor"));
       if (!tab.rights.includes("edit")) throw Error("This document is read only");
@@ -2139,7 +2170,298 @@ export async function connectSharedWorkspaceIframe(
         if (stroke && !Array.from(tab.strokes.values()).includes(undefined)) tab.strokes.clear();
       });
   }
+  type Playback = {
+    tab: Tab;
+    history: DocumentCommit[];
+    checkpoint: ArrayBuffer;
+    start: number;
+    end: number;
+    at: number;
+    speed: number;
+    state: ReplayState["state"];
+    mounted: boolean;
+    alternate?: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+    handle?: ReplayHandle;
+  };
+  let playback: Playback | undefined;
+  function announce(p: Playback) {
+    const state: ReplayState = {
+      document: p.tab.document,
+      state: p.state,
+      revision: p.at,
+      startRevision: p.start,
+      endRevision: p.end,
+      liveRevision: p.tab.revision,
+    };
+    iframe.contentWindow?.postMessage({ type: "besprited:replay-state", ...state }, location.origin);
+    try {
+      options.onReplayStateChange?.(state);
+    } catch (e) {
+      console.error(e);
+    }
+  }
+  function cancelTick(p: Playback) {
+    clearTimeout(p.timer);
+    p.timer = undefined;
+  }
+  async function restore(p: Playback) {
+    cancelTick(p);
+    switching = true;
+    updateInput();
+    try {
+      if (p.mounted) await command({ slot: p.tab.slot });
+      p.mounted = false;
+      playback = undefined;
+      p.history = [];
+      p.checkpoint = new ArrayBuffer(0);
+      editor.setRevision(p.tab.rendered);
+      // A status reply is ordered after all preceding live commits.
+      try {
+        if (p.tab.online) await p.tab.transport.request({ action: "status" }, p.tab.revision);
+        await drain(p.tab);
+      } finally {
+        await command({ chrome });
+        syncTabs();
+      }
+      p.at = p.tab.rendered;
+      p.state = "live";
+      announce(p);
+    } finally {
+      switching = false;
+      updateInput();
+    }
+  }
+  async function position(p: Playback, target: number) {
+    let reset = !p.mounted || target < p.at;
+    if (reset) {
+      p.alternate = p.mounted && !p.alternate;
+      p.at = 0;
+    }
+    // A scrub can cross many commits. Present only the end of each bounded
+    // batch. A backward seek opens an alternate native view, never live HEAD.
+    while (reset || p.at < target) {
+      if (closed) throw Error("Workspace closed");
+      const batch: string[] = [];
+      let size = 0;
+      while (p.at + batch.length < target && batch.length < 64 && size < 524288) {
+        const body = p.history[p.at + batch.length].body;
+        batch.push(body);
+        size += body.length;
+      }
+      p.mounted = true;
+      await command({
+        replay: true, batch,
+        ...(reset ? { bytes: p.checkpoint, alternate: p.alternate } : {}),
+      });
+      reset = false;
+      p.at += batch.length;
+    }
+    editor.setRevision(p.at);
+  }
+  function tick(p: Playback) {
+    cancelTick(p);
+    if (p.state !== "playing" || playback !== p || closed) return;
+    if (p.at >= p.end) {
+      p.state = "paused";
+      announce(p);
+      return;
+    }
+    p.timer = setTimeout(() => {
+      void serial(async () => {
+        if (playback !== p || p.state !== "playing") return;
+        try {
+          await position(p, p.at + 1);
+          if (p.at === p.end) p.state = "paused";
+          announce(p);
+          tick(p);
+        } catch (e) {
+          await restore(p);
+          throw e;
+        }
+      }).catch((e) => report(e, p.tab));
+    }, 100 / p.speed);
+  }
+  function validSpeed(value: number) {
+    if (!Number.isFinite(value) || value <= 0 || value > 120) throw Error("Invalid replay speed");
+    return value;
+  }
+  async function loadHistory(tab: Tab) {
+    await tab.transport.request({ action: "status" }, tab.revision);
+    const { revision: end, head } = tab.transport.verifiedHead();
+    const history: DocumentCommit[] = [];
+    let checkpoint = new ArrayBuffer(0),
+      chain = "";
+    const digest = async (bytes: Uint8Array<ArrayBuffer>) =>
+      Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) =>
+        b.toString(16).padStart(2, "0"),
+      ).join("");
+    do {
+      const page = await tab.transport.request(
+        { action: "history", cursor: history.length, end },
+        end,
+      );
+      if (page.revision !== end || !page.changes || (!page.changes.length && history.length < end))
+        throw Error("Incomplete replay history");
+      if (!history.length) {
+        if (!page.checkpoint) throw Error("Missing replay checkpoint");
+        const raw = atob(page.checkpoint);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        checkpoint = bytes.buffer;
+        chain = await digest(bytes);
+      }
+      for (const change of page.changes) {
+        if (change.revision !== history.length + 1 || change.revision > end)
+          throw Error("Invalid replay revision");
+        chain = await digest(new TextEncoder().encode(chain + "\n" + change.body));
+        if (chain !== change.chain) throw Error("Invalid replay digest");
+        history.push(change);
+      }
+    } while (history.length < end);
+    if (chain !== head) throw Error("Replay does not match the live journal");
+    return { history, checkpoint };
+  }
+  const startReplay = (opts: ReplayOptions = {}): Promise<ReplayHandle> =>
+    serial(async () => {
+      if (playback) throw Error("Stop the current replay first");
+      const tab = opts.document === undefined ? selected : tabs.get(opts.document);
+      if (!tab || !tab.online || tab.failed) throw Error("Replay requires a connected document");
+      const speed = validSpeed(opts.speed ?? 1);
+      const { history, checkpoint } = await loadHistory(tab);
+      const start = opts.fromRevision ?? 0,
+        end =
+          opts.toRevision === undefined || opts.toRevision === "head"
+            ? history.length
+            : opts.toRevision;
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        start > end ||
+        end > history.length
+      )
+        throw Error("Invalid replay range");
+      if (tab !== selected) await activate(tab);
+      await drain(tab);
+      const p: Playback = {
+        tab,
+        history,
+        checkpoint,
+        start,
+        end,
+        speed,
+        state: "seeking",
+        at: 0,
+        mounted: false,
+      };
+      const control = (fn: () => Promise<void> | void) =>
+        serial(async () => {
+          if (playback !== p) throw Error("Replay has ended");
+          await fn();
+        });
+      async function seek(target: number) {
+        if (!Number.isSafeInteger(target) || target < p.start || target > p.end)
+          throw Error("Revision outside replay range");
+        cancelTick(p);
+        p.state = "seeking";
+        announce(p);
+        try {
+          await position(p, target);
+        } catch (e) {
+          await restore(p);
+          throw e;
+        }
+        p.state = "paused";
+        announce(p);
+      }
+      p.handle = {
+        play: () =>
+          control(() => {
+            if (p.at < p.end) {
+              p.state = "playing";
+              announce(p);
+              tick(p);
+            }
+          }),
+        pause: () =>
+          control(() => {
+            cancelTick(p);
+            p.state = "paused";
+            announce(p);
+          }),
+        step: (n = 1) =>
+          control(() => {
+            if (!Number.isSafeInteger(n)) throw Error("Expected an integer step");
+            return seek(Math.max(p.start, Math.min(p.end, p.at + n)));
+          }),
+        seek: (revision) => control(() => seek(revision)),
+        setSpeed: (value) =>
+          control(() => {
+            p.speed = validSpeed(value);
+            tick(p);
+          }),
+        stop: () =>
+          serial(async () => {
+            if (playback === p) await restore(p);
+          }),
+      };
+      switching = true;
+      updateInput();
+      try {
+        await command({ chrome: "minimal" });
+        playback = p;
+        syncTabs();
+        await position(p, start);
+        p.state = opts.autoplay !== false && start < end ? "playing" : "paused";
+        announce(p);
+        tick(p);
+        return p.handle;
+      } catch (e) {
+        if (playback === p) await restore(p);
+        throw e;
+      } finally {
+        switching = false;
+        updateInput();
+      }
+    });
+  let replayMessages = Promise.resolve();
+  async function replayMessage(data: Record<string, unknown>) {
+    if (typeof data.document !== "string" || !tabs.has(data.document))
+      throw Error("Unknown replay document");
+    if (data.action === "start") {
+      await startReplay(data as unknown as ReplayOptions);
+      return;
+    }
+    const h = playback?.handle;
+    if (!h || data.document !== playback?.tab.document) throw Error("No matching replay");
+    switch (data.action) {
+      case "play":
+        return h.play();
+      case "pause":
+        return h.pause();
+      case "stop":
+        return h.stop();
+      case "step":
+        return h.step((data.delta ?? 1) as number);
+      case "seek":
+        return h.seek(data.revision as number);
+      case "setSpeed":
+        return h.setSpeed(data.speed as number);
+      default:
+        throw Error("Unknown replay action");
+    }
+  }
   const listener = (e: MessageEvent) => {
+    if (e.origin === location.origin && e.source === iframe.contentWindow &&
+        e.data?.type === "besprited:replay-request") {
+      replayMessages = replayMessages.then(() => replayMessage(e.data)).catch((error) => {
+        iframe.contentWindow?.postMessage({ type: "besprited:replay-error", document: e.data.document,
+          message: String(error) }, location.origin);
+        report(error, selected);
+      });
+      return;
+    }
     if (
       e.origin !== location.origin ||
       e.source !== iframe.contentWindow ||
@@ -2154,6 +2476,7 @@ export async function connectSharedWorkspaceIframe(
     if (action === "menu") options.onTabMenu?.(id);
   };
   function close() {
+    if (playback) cancelTick(playback);
     closed = true;
     iframe.inert = true;
     window.removeEventListener("message", listener);
@@ -2169,6 +2492,7 @@ export async function connectSharedWorkspaceIframe(
     throw error;
   }
   return {
+    startReplay,
     openDocumentTab,
     activateDocumentTab,
     listDocumentTabs,
@@ -2177,6 +2501,7 @@ export async function connectSharedWorkspaceIframe(
     saveActiveDocument: () => serial(() => save(selected, "host")),
     revertActiveDocumentToSaved: () =>
       serial(async () => {
+        if (playback) throw Error("Stop replay before discarding");
         const tab = selected;
         await drain(tab);
         if (tab.rendered !== tab.saved) {

@@ -492,3 +492,72 @@ snapshot and edited cel pixels to 4,194,304 each, and the encoded transaction
 to 1.9 MB. The disposable process has a 512 MiB address-space cap, four
 CPU seconds and seven wall seconds. Only native edit commands enter the
 journal. Clients replay them without executing scripts.
+
+## Native journal replay (v0.7.0)
+
+Use the matching web bundle and document service. The workspace handle owns
+one playback session. A reader can replay a document without edit or export
+access. Feature-detect `workspace.startReplay` on the same-origin workspace.
+
+```ts
+const workspace = await connectSharedWorkspaceIframe(iframe, endpoint, {
+  onReplayStateChange({ document, state, revision, startRevision, endRevision, liveRevision }) {
+    updateScrubber({ document, state, revision, startRevision, endRevision, liveRevision });
+  },
+});
+const replay = await workspace.startReplay({
+  document: endpoint.document, fromRevision: 0, toRevision: "head",
+  speed: 1, autoplay: true,
+});
+await replay.pause();
+await replay.step(1);
+await replay.step(-1);
+await replay.seek(0);
+await replay.setSpeed(2);
+await replay.play();
+await replay.stop();
+```
+
+All options are optional. Defaults are the active tab and the values above.
+The inclusive range freezes at start. States are `playing`, `paused`,
+`seeking` and `live`. End of playback pauses on the last revision.
+Step clamps to the range. Seek rejects out-of-range revisions. Both pause.
+Speed is a multiplier above zero and at most 120. At 1× the player waits
+100 ms between completed commits. Actual rate depends on rendering cost.
+A single paint or Lua transaction appears as one step. Timing between
+original author actions is unavailable.
+
+The native viewer uses the live tab's starting zoom and pan. The journal is
+verified in memory on start. Moving backward rebuilds a temporary document
+from revision zero in batches, so long histories take more time and memory.
+Each live tab keeps its own connection. While viewing history the widget
+blocks edits, saves and discard. Other clients can keep working.
+`liveRevision` tracks incoming commits independently of the scrubber.
+Stop or select another tab to return to the live document, apply queued
+commits, and restore the editing mode. No live undo or export is performed.
+
+### Iframe messages
+
+Send messages to the connected iframe from its same-origin parent. Include
+the document ID on every call. The host can use the callback or listen for
+messages from this iframe with type `besprited:replay-state` (same fields)
+and `besprited:replay-error` (document and message).
+
+```js
+function send(action, fields = {}) {
+  iframe.contentWindow.postMessage({
+    type: "besprited:replay", document: endpoint.document, action, ...fields
+  }, location.origin);
+}
+window.addEventListener("message", e => {
+  if (e.origin !== location.origin || e.source !== iframe.contentWindow) return;
+  if (e.data?.type === "besprited:replay-state") updateScrubber(e.data);
+  if (e.data?.type === "besprited:replay-error") showError(e.data.message);
+});
+send("start", { fromRevision: 0, toRevision: "head", autoplay: false });
+send("step", { delta: 1 });
+send("seek", { revision: 0 });
+send("setSpeed", { speed: 2 });
+send("play");
+// Later use send("pause") and send("stop").
+```

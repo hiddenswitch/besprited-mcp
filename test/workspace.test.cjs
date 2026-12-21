@@ -79,6 +79,7 @@ test(
     await page.evaluate(async (ep) => {
       window.saves = [];
       window.changes = [];
+      window.states = [];
       window.errors = [];
       window.frame = document.querySelector("iframe");
       window.ws = await exports.connectSharedWorkspaceIframe(frame, ep, {
@@ -87,6 +88,7 @@ test(
           errors.push(e.message);
           console.error(e.message);
         },
+        onReplayStateChange: (state) => states.push(state),
         onDocumentSaved: (e) => saves.push(e),
         onActiveDocumentChange: (t) => changes.push(t.name),
       });
@@ -276,6 +278,151 @@ test(
     await visible(4, true);
     assert.ok(image("step4").data.includes(Buffer.from([233, 7, 13, 255])));
     assert.deepEqual(await page.evaluate(() => errors), []);
+    await page.evaluate(async (document) => {
+      window.replay = await ws.startReplay({
+        document,
+        fromRevision: 0,
+        toRevision: "head",
+        speed: 1,
+        autoplay: false,
+      });
+    }, small.document);
+    const pixel = async (name, color, expected) => {
+      await shot(name);
+      assert.equal(image(name).data.includes(Buffer.from(color)), expected, name);
+    };
+    const green = [23, 223, 141, 255],
+      red = [233, 7, 13, 255],
+      blue = [7, 113, 249, 255];
+    await pixel("zero", green, false);
+    assert.equal(width("zero"), 256);
+    await page.evaluate(() => replay.step(1));
+    await pixel("one", green, true);
+    await page.evaluate(() => replay.step());
+    await pixel("two", green, false);
+    await page.evaluate(() => replay.step(-1));
+    await pixel("back", green, true);
+    await page.evaluate(() => replay.seek(4));
+    await pixel("four", red, true);
+    await page.evaluate(() => replay.seek(1));
+    await pixel("rewind", red, false);
+    await assert.rejects(
+      page.evaluate(() => ws.saveActiveDocument()),
+      /Stop replay/,
+    );
+    await assert.rejects(
+      page.evaluate(() => ws.revertActiveDocumentToSaved()),
+      /Stop replay/,
+    );
+    await assert.rejects(
+      page.evaluate(() => replay.seek(5)),
+      /outside/,
+    );
+    const live = await tool("lua", {
+      expectedRevision: 4,
+      source: "app.activeSprite.layers[2].layers[1]:cel(1).image:drawPixel(2,2,Color(7,113,249))",
+    });
+    assert.equal(live.isError, false, live.content[0].text);
+    await page.waitForFunction(() => states.at(-1).liveRevision === 5);
+    await pixel("still", blue, false);
+    await page.evaluate(async () => {
+      await replay.setSpeed(0.1);
+      await replay.play();
+      await replay.pause();
+      await replay.setSpeed(4);
+      await replay.play();
+    });
+    await page.waitForFunction(
+      () => states.at(-1).revision === 4 && states.at(-1).state === "paused",
+    );
+    await pixel("end", red, true);
+    await page.evaluate(() => replay.stop());
+    await pixel("live", blue, true);
+    assert.equal((await c.getStatus()).revision, 5);
+    assert.equal((await c.getStatus()).saved, 3);
+    await page.evaluate((document) => {
+      window.responses = [];
+      addEventListener("message", (e) => {
+        if (
+          e.source === frame.contentWindow &&
+          e.origin === location.origin &&
+          e.data?.type === "besprited:replay-state"
+        )
+          responses.push(e.data);
+      });
+      window.sendReplay = (action, fields = {}) =>
+        frame.contentWindow.postMessage(
+          { type: "besprited:replay", document, action, ...fields },
+          location.origin,
+        );
+      sendReplay("start", { autoplay: false, fromRevision: 1, toRevision: 4 });
+    }, small.document);
+    await page.waitForFunction(
+      () => states.at(-1).revision === 1 && states.at(-1).state === "paused",
+    );
+    await page.evaluate(() => sendReplay("seek", { revision: 4 }));
+    await page.waitForFunction(
+      () => states.at(-1).revision === 4 && states.at(-1).state === "paused",
+    );
+    await pixel("message", red, true);
+    await page.evaluate(() => sendReplay("stop"));
+    await page.waitForFunction(() => states.at(-1).state === "live");
+    await page.waitForFunction(() => responses.at(-1)?.state === "live");
+    await pixel("restored", blue, true);
+    assert.equal(await page.evaluate(() => wasm === frame.contentWindow.Module), true);
+    assert.equal(sockets.length, 3);
+    assert.ok(sockets.every((s) => !s.isClosed()));
+    assert.deepEqual(await page.evaluate(() => errors), []);
+    // Cross a native batch boundary and rewind twice without showing live HEAD.
+    const d = localBackend();
+    t.after(() => d.close());
+    const raster = await make(d, "Raster", 32, 32);
+    const transport = require("../dist").openDocumentTransport(
+      raster,
+      () => {},
+      () => {},
+      true,
+    );
+    try {
+      await transport.ready;
+      for (let n = 0; n < 66; n++) {
+        await transport.request(
+          {
+            action: "paint",
+            native: false,
+            frame: 0,
+            pixels: [[0, n % 32, Math.floor(n / 32), 0xfffa3117]],
+          },
+          n,
+        );
+      }
+      await transport.request({ action: "save", expectedRevision: 66 }, 66);
+    } finally {
+      transport.close();
+    }
+    await page.evaluate(async (ep) => {
+      await ws.openDocumentTab(ep, { name: "Raster.aseprite", activate: true });
+      await ws.setChrome("full");
+      window.replay = await ws.startReplay({ autoplay: false });
+      await replay.seek(66);
+    }, raster);
+    await shot("batch66");
+    await page.evaluate(() => replay.seek(1));
+    await shot("batch1");
+    await page.evaluate(() => replay.seek(0));
+    await shot("batch0");
+    const count = (name) => {
+      const data = image(name).data;
+      let n = 0;
+      for (let i = 0; i < data.length; i += 4) if (data.readUInt32BE(i) === 0x1731faff) n++;
+      return n;
+    };
+    assert.deepEqual([count("batch0"), count("batch1"), count("batch66")], [0, 64, 66 * 64]);
+    await page.evaluate((ep) => ws.activateDocumentTab(ep.document), small);
+    assert.equal(await page.evaluate(() => states.at(-1).state), "live");
+    await pixel("other", blue, true);
+    assert.equal((await d.getStatus()).revision, 66);
+    await page.evaluate(() => replay.stop());
     await page.evaluate(() => ws.close());
   },
 );

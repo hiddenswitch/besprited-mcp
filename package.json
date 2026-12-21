@@ -1,6 +1,6 @@
 {
   "name": "@hiddenswitch/besprited-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Shared Besprited browser MessageChannel bridge, session broker, Playwright Unix-socket host, and MCP server for live .ase/.aseprite pixel editing",
   "license": "MIT",
   "packageManager": "yarn@4.18.1",

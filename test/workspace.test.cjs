@@ -4,6 +4,52 @@ const fs = require("node:fs"),
   path = require("node:path");
 const { chromium } = require("playwright-core");
 const { localBackend } = require("../dist");
+
+async function serveWorkspace(t, scale = "") {
+  const query = scale ? `&uiScale=${encodeURIComponent(scale)}` : "";
+  const server = require("node:http").createServer((req, res) => {
+    const file = new URL(req.url, "http://localhost").pathname;
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    if (file === "/") {
+      res.setHeader("Content-Type", "text/html");
+      return res.end(
+        `<style>*{margin:0;border:none}iframe{width:100%;height:100%}</style><script>var exports={};</script><script src="/bridge.js"></script><iframe src="/besprited.html?chrome=minimal${query}"></iframe>`,
+      );
+    }
+    if (
+      ![
+        "/bridge.js",
+        "/besprited.html",
+        "/besprited.js",
+        "/besprited.wasm",
+        "/besprited.data",
+      ].includes(file)
+    ) {
+      res.writeHead(404);
+      return res.end();
+    }
+    res.setHeader(
+      "Content-Type",
+      file.endsWith(".js")
+        ? "application/javascript"
+        : file.endsWith(".html")
+          ? "text/html"
+          : file.endsWith(".wasm")
+            ? "application/wasm"
+            : "application/octet-stream",
+    );
+    fs.createReadStream(
+      file === "/bridge.js"
+        ? path.resolve(__dirname, "../dist/browser.js")
+        : path.join(process.env.BESPRITED_DIR, file),
+    ).pipe(res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return server;
+}
+
 test(
   "one native iframe, viewer camera, two live documents, save and discard",
   { timeout: 65000 },
@@ -35,46 +81,7 @@ test(
     page.setDefaultTimeout(6500);
     const sockets = [];
     page.on("websocket", (s) => sockets.push(s));
-    const server = require("node:http").createServer((req, res) => {
-      const file = new URL(req.url, "http://localhost").pathname;
-      res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-      res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-      if (file === "/") {
-        res.setHeader("Content-Type", "text/html");
-        return res.end(
-          '<style>*{margin:0;border:none}iframe{width:100%;height:100%}</style><script>var exports={};</script><script src="/bridge.js"></script><iframe src="/besprited.html?chrome=minimal"></iframe>',
-        );
-      }
-      if (
-        ![
-          "/bridge.js",
-          "/besprited.html",
-          "/besprited.js",
-          "/besprited.wasm",
-          "/besprited.data",
-        ].includes(file)
-      ) {
-        res.writeHead(404);
-        return res.end();
-      }
-      res.setHeader(
-        "Content-Type",
-        file.endsWith(".js")
-          ? "application/javascript"
-          : file.endsWith(".html")
-            ? "text/html"
-            : file.endsWith(".wasm")
-              ? "application/wasm"
-              : "application/octet-stream",
-      );
-      fs.createReadStream(
-        file === "/bridge.js"
-          ? path.resolve(__dirname, "../dist/browser.js")
-          : path.join(process.env.BESPRITED_DIR, file),
-      ).pipe(res);
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => server.close());
+    const server = await serveWorkspace(t);
     await page.goto("http://127.0.0.1:" + server.address().port);
     await page.evaluate(async (ep) => {
       window.saves = [];
@@ -473,3 +480,85 @@ test(
     assert.equal((await a.getStatus()).revision, 2);
   },
 );
+
+test("native theme scale and 8x sprite pitch are independent", { timeout: 110000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || process.cwd(), "scale-"));
+  console.log(dir);
+  process.env.BESPRITED_STATE_DIR = path.join(dir, "state");
+  process.env.BESPRITED_IDLE_SECONDS = "90";
+  const a = localBackend();
+  t.after(() => a.close());
+  await a.createFile(path.join(dir, "Icon.aseprite"), 32, 32);
+  await a.runLua({
+    source: "for p in app.activeImage:pixels(Rectangle(12,12,8,8)) do p(Color(7,113,249)) end",
+  });
+  const grant = await a.connectWidget({});
+  const ep = {
+    url: grant.backend.replace("http", "ws") + grant.wsPath,
+    document: grant.document,
+    token: grant.token,
+  };
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM || "/usr/bin/google-chrome",
+    args: ["--use-angle=swiftshader", "--enable-webgl"],
+  });
+  t.after(() => browser.close());
+  for (const [mode, width, dpr] of [
+    ["compact", 510, 1],
+    ["compact", 510, 2],
+    ["normal", 510, 1],
+    ["normal", 510, 2],
+    ["auto", 510, 1],
+    ["auto", 767, 2],
+    ["auto", 768, 2],
+    ["", 510, 1],
+  ]) {
+    const server = await serveWorkspace(t, mode);
+    const page = await browser.newPage({
+      viewport: { width, height: 560 },
+      deviceScaleFactor: dpr,
+    });
+    await page.goto("http://127.0.0.1:" + server.address().port);
+    await page.evaluate(async (ep) => {
+      window.frame = document.querySelector("iframe");
+      window.ws = await exports.connectSharedWorkspaceIframe(frame, ep, { name: "Icon.aseprite" });
+      window.wasm = frame.contentWindow.Module;
+    }, ep);
+    const label = [mode, width, dpr].join("-");
+    for (const chrome of ["minimal", "full"]) {
+      await page.evaluate((c) => ws.setChrome(c), chrome);
+      await page.waitForTimeout(350);
+      const png = require("pngjs").PNG.sync.read(
+        await page.screenshot({ path: path.join(dir, label + "-" + chrome + ".png") }),
+      );
+      assert.equal(png.width, width * dpr);
+      const compact = mode === "compact" || (mode === "auto" && width < 768);
+      const scale = dpr * (compact ? 1 : 2);
+      // The native Icon.aseprite filename spans 64 theme units. Check the
+      // glyph edges in backing pixels, above the tools and outside the icons.
+      const xs = [];
+      for (let y = 0; y < (chrome === "minimal" ? 13 : 27) * scale; y++) {
+        for (let x = 25 * scale; x < 95 * scale; x++) {
+          if (png.data.readUInt32BE((y * png.width + x) * 4) === 0xffffffff) xs.push(x);
+        }
+      }
+      assert.equal(Math.max(...xs) - Math.min(...xs) + 1, 64 * scale, label + " " + chrome);
+      // Ignore the tiny duplicate in full mode's native preview panel.
+      const rows = [];
+      for (let y = 0; y < png.height; y++) {
+        let run = 0;
+        for (let x = 0; x < png.width; x++) {
+          if (png.data.readUInt32BE((y * png.width + x) * 4) === 0x0771f9ff) run++;
+          else {
+            if (run > 8) rows.push(run);
+            run = 0;
+          }
+        }
+      }
+      assert.deepEqual(rows, Array(64).fill(64), label + " " + chrome);
+    }
+    assert.ok(await page.evaluate(() => frame.contentWindow.Module === wasm));
+    await page.evaluate(() => ws.close());
+    await page.close();
+  }
+});

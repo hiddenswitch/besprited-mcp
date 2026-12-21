@@ -561,3 +561,20 @@ send("setSpeed", { speed: 2 });
 send("play");
 // Later use send("pause") and send("stop").
 ```
+
+## Compact embedded UI (v0.7.1)
+
+Set the iframe URL before the editor starts. For a 510px Workshop widget use
+`besprited.html?chrome=minimal&uiScale=compact`. Continue using
+`workspace.setChrome("full")` and `workspace.setChrome("minimal")` on the
+same iframe. Both modes share the selected native theme scale.
+
+- `compact` uses one theme unit per CSS pixel at 1× and 2× device density.
+- `normal` selects the standard web UI, twice the compact scale at those densities.
+- `auto` selects compact below 768 CSS pixels of iframe width and normal otherwise.
+
+The editor samples width and device density at startup. Resizing never
+changes the theme mid-session. Omit the parameter to retain the existing
+preference and default behavior. Native sprite zoom stays independent of
+the UI. At 8× each sprite pixel covers eight backing pixels per axis,
+including on Retina displays. Do not scale the iframe with CSS.

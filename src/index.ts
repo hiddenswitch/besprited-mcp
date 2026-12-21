@@ -7,3 +7,4 @@ export * from "./watchdog";
 export * from "./playwright";
 export * from "./mcp";
 export * from "./document-backend";
+export { localBackend } from "./local";

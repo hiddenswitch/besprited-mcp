@@ -965,3 +965,105 @@ test("copy pins source bytes and sends one guarded destination paint", async () 
     { sourceRevision: 8, revision: 12, pixels: 2 });
   assert.equal(writes, 1);
 });
+
+test("besprited_connect_widget exposes embedded browser widget grants on supporting backends", async () => {
+  const calls = [];
+  const server = new pkg.BespritedMcpServer({
+    backend: {
+      async executeOperation() {
+        return { png: "" };
+      },
+      async connectWidget(options) {
+        calls.push(options);
+        return {
+          backend: "http://127.0.0.1:41923",
+          wsPath: "/documents",
+          document: "a".repeat(64),
+          token: "t".repeat(43),
+          name: "sprite.aseprite",
+          filePath: "/workspace/artifacts/sprite.aseprite",
+          readOnly: Boolean(options?.readOnly),
+        };
+      },
+    },
+  });
+
+  const list = await server.handlePayload({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.ok(list.result.tools.some((t) => t.name === "besprited_connect_widget"));
+
+  const writable = await server.handlePayload({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "besprited_connect_widget", arguments: {} },
+  });
+  assert.equal(writable.result.isError, false);
+  assert.equal(writable.result.structuredContent.document, "a".repeat(64));
+  assert.equal(writable.result.structuredContent.readOnly, false);
+
+  const ro = await server.handlePayload({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "besprited_connect_widget", arguments: { readOnly: true } },
+  });
+  assert.equal(ro.result.isError, false);
+  assert.equal(ro.result.structuredContent.readOnly, true);
+  assert.equal(calls.length, 2);
+});
+
+test("ensureBespritedRuntimeWebBundle extracts and verifies runtime tar.gz web assets", async () => {
+  const zlib = require("node:zlib");
+  const crypto = require("node:crypto");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-runtime-web-"));
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-runtime-cache-"));
+  try {
+    const makeTarBlock = (entryName, content) => {
+      const header = Buffer.alloc(512, 0);
+      Buffer.from(entryName, "utf8").copy(header, 0);
+      Buffer.from("0000644\0", "ascii").copy(header, 100);
+      Buffer.from("0001750\0", "ascii").copy(header, 108);
+      Buffer.from("0001750\0", "ascii").copy(header, 116);
+      Buffer.from(content.length.toString(8).padStart(11, "0") + "\0", "ascii").copy(header, 124);
+      Buffer.from("00000000000\0", "ascii").copy(header, 136);
+      Buffer.from("        ", "ascii").copy(header, 148);
+      header[156] = "0".charCodeAt(0);
+      Buffer.from("ustar\0", "ascii").copy(header, 257);
+      Buffer.from("00", "ascii").copy(header, 263);
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += header[i];
+      Buffer.from(sum.toString(8).padStart(6, "0") + "\0 ", "ascii").copy(header, 148);
+      const pad = (512 - (content.length % 512)) % 512;
+      return Buffer.concat([header, content, Buffer.alloc(pad, 0)]);
+    };
+
+    const rev = "0efcc45f18d377ad9f447ea587cd156f564fbac0";
+    const tar = Buffer.concat([
+      makeTarBlock("runtime/REVISION", Buffer.from(rev + "\n")),
+      makeTarBlock("runtime/LICENSE.txt", Buffer.from("MIT\n")),
+      makeTarBlock("runtime/web/besprited.html", Buffer.from("<!doctype html>")),
+      makeTarBlock("runtime/web/besprited.js", Buffer.from("console.log('ok');")),
+      makeTarBlock("runtime/web/besprited.wasm", Buffer.from([0x00, 0x61, 0x73, 0x6d])),
+      makeTarBlock("runtime/web/besprited.data", Buffer.from("DATA")),
+      Buffer.alloc(1024, 0),
+    ]);
+    const gz = zlib.gzipSync(tar);
+    const sha = crypto.createHash("sha256").update(gz).digest("hex");
+    const tarPath = path.join(cacheDir, "runtime.tar.gz");
+    fs.writeFileSync(tarPath, gz);
+
+    const installed = await pkg.ensureBespritedRuntimeWebBundle({
+      directory: tmpDir,
+      revision: rev,
+      checksum: sha,
+      tarballPath: tarPath,
+      cacheDirectory: path.join(cacheDir, "extracted"),
+    });
+    assert.equal(installed.installed, true);
+    assert.equal(installed.revision, rev);
+    assert.equal(await pkg.isBespritedInstalled(tmpDir, sha), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});

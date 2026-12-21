@@ -1,3 +1,4 @@
+import { requestTrace } from "./telemetry";
 import { copySharedRegion, openDocumentTransport, type DocumentEndpoint, networkOperations } from "./browser";
 import type { BespritedMcpBackend } from "./mcp";
 
@@ -11,7 +12,7 @@ export async function createDocumentBackend(
       revision = c.revision;
     },
     () => {},
-    true,
+    true, requestTrace,
   );
   const initial = await rpc.ready;
   revision = initial.revision;
@@ -22,7 +23,7 @@ export async function createDocumentBackend(
       // Never accept a URL, path or credential from a tool argument.
       const source = openDocumentTransport(
         { url: endpoint.url, token: endpoint.token, document: sourceDocument },
-        () => {}, () => {}, true,
+        () => {}, () => {}, true, requestTrace,
       );
       try {
         const joined = await source.ready;

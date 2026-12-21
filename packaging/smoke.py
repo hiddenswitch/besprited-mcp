@@ -32,7 +32,18 @@ with tempfile.TemporaryDirectory() as folder:
                                   clientInfo=dict(name="smoke", version="1")))
         print('{"jsonrpc":"2.0","method":"notifications/initialized"}', file=proc.stdin, flush=True)
         call(2, "create", filePath="/art/test.aseprite", width=8, height=8)
-        call(3, "paint", frame=0, layer=0, pixels=[dict(x=3, y=4, rgba=[255, 80, 30, 255])])
+        painted = rpc(3, "tools/call", {
+            "name": "besprited_paint",
+            "arguments": dict(frame=0, layer=0, pixels=[dict(x=3, y=4, rgba=[255, 80, 30, 255])]),
+            "_meta": {"returnOtelSpans": True},
+        })
+        spans = painted["_meta"]["otelSpans"]
+        assert spans[0]["name"] == "besprited.mcp.paint"
+        edit = next(s for s in spans if s["name"] == "besprited.document.paint")
+        assert edit["parentSpanId"] == spans[0]["spanId"]
+        # The export reader may separately replay this paint under save.
+        assert any(s["name"] == "besprited.worker.paint" and s["parentSpanId"] == edit["spanId"]
+                   for s in spans)
         call(4, "save")
         status = call(5, "status")["structuredContent"]
         assert status["saved"] == status["revision"] == 1
@@ -40,6 +51,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert editor["joinUrl"].startswith(editor["backend"] + "/local#")
         reader = call(7, "open_browser", launch=False, readOnly=True)["structuredContent"]
         assert reader["backend"] == editor["backend"] and reader["joinUrl"] != editor["joinUrl"]
+        grant = call(8, "connect_widget", readOnly=True)["structuredContent"]
+        assert grant["backend"] == editor["backend"] and grant["readOnly"] and grant["wsPath"] == "/documents"
         for page in ("/local", "/besprited.js"):
             with urllib.request.urlopen(editor["backend"] + page, timeout=10) as response:
                 assert b"bespritedSetTabs" in response.read(), page

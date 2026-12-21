@@ -1,3 +1,4 @@
+import { tracedTool } from "./telemetry";
 import { DocumentPixelConflict } from "./browser";
 import { z } from "zod";
 import { PatchReviews, reviewOptions } from "./preview";
@@ -74,10 +75,21 @@ export interface BespritedOperationExecutionResult {
 
 type ReviewOperations = Pick<PatchReviews, "preview" | "apply">;
 
+export interface BespritedWidgetGrant {
+  backend: string;
+  wsPath: "/documents";
+  document: string;
+  token: string;
+  name: string;
+  filePath: string;
+  readOnly: boolean;
+}
+
 export interface BespritedMcpBackend {
   createFile?(filePath: string, width: number, height: number): Promise<Record<string, unknown>>;
   frontend?(screen: string, action: "show" | "close" | "disconnect", readOnly: boolean): Promise<Record<string, unknown>>;
   openBrowser?(launch: boolean, readOnly: boolean): Promise<Record<string, unknown>>;
+  connectWidget?(options?: { readOnly?: boolean }): Promise<BespritedWidgetGrant>;
   reviews?: ReviewOperations;
   copyRegion?(options: RegionCopyRequest): Promise<{
     document: string; sourceDocument: string; sourceGeneration: string;
@@ -234,6 +246,16 @@ const browserTool = {
   inputSchema: {
     type: "object",
     properties: { launch: { type: "boolean", default: true }, readOnly: { type: "boolean", default: false } },
+    additionalProperties: false,
+  },
+};
+const widgetTool = {
+  name: "besprited_connect_widget",
+  description:
+    "Issue an embedded browser widget connection grant for the currently open shared .ase/.aseprite document backend so an embedded Workshop browser frontend can attach over the besprited.v1 WebSocket protocol. Set readOnly:true for a read-only viewer.",
+  inputSchema: {
+    type: "object",
+    properties: { readOnly: { type: "boolean", default: false } },
     additionalProperties: false,
   },
 };
@@ -872,7 +894,7 @@ export class BespritedMcpServer {
     this.backend = options.backend;
     this.reviews = this.backend.reviews ?? new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
-    this.version = options.version ?? "0.3.0";
+    this.version = options.version ?? "0.4.0";
     this.captureMirrorPath = options.captureMirrorPath;
   }
 
@@ -946,6 +968,7 @@ export class BespritedMcpServer {
               ...(this.backend.createFile ? [createTool] : []),
               ...(this.backend.frontend ? [frontendTool] : []),
               ...(this.backend.openBrowser ? [browserTool] : []),
+              ...(this.backend.connectWidget ? [widgetTool] : []),
             ],
           },
         };
@@ -957,7 +980,10 @@ export class BespritedMcpServer {
           req.params?.arguments && typeof req.params.arguments === "object"
             ? (req.params.arguments as Record<string, unknown>)
             : {};
-        const toolResult = await this.executeTool(toolName, rawArgs);
+        const known = [...TOOL_DESCRIPTORS, copyTool, createTool, frontendTool, browserTool, widgetTool]
+          .some(t => t.name === toolName);
+        const toolResult = await tracedTool(known ? toolName.slice("besprited_".length) : "unknown",
+          req.params?._meta, () => this.executeTool(toolName, rawArgs));
         return {
           jsonrpc: "2.0",
           id: req.id ?? null,
@@ -1891,6 +1917,21 @@ export class BespritedMcpServer {
           isError: false,
           structuredContent: result,
           content: [{ type: "text", text: (args.readOnly ? "Private read-only link: " : "Private edit link: ") + result.joinUrl }],
+        };
+      }
+      if (toolName === widgetTool.name && this.backend.connectWidget) {
+        if (args.readOnly !== undefined && typeof args.readOnly !== "boolean")
+          throw new Error("Expected boolean readOnly");
+        const result = await this.backend.connectWidget({ readOnly: args.readOnly === true });
+        return {
+          isError: false,
+          structuredContent: { ...result },
+          content: [
+            {
+              type: "text",
+              text: `Issued a ${result.readOnly ? "read-only" : "writable"} widget grant for ${result.name}.`,
+            },
+          ],
         };
       }
       if (toolName === createTool.name && this.backend.createFile) {

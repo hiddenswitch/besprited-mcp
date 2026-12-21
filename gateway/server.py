@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import string
+import time
 from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, TraceConfig, WSMsgType, web
@@ -63,7 +64,24 @@ async def screen(request):
 
 
 async def control(request):
+    start = time.time_ns()
     data = await request.json()
+    carrier = data.pop("_otel", None)
+
+    def reply(result):
+        # The private control socket returns timing to MCP only. Never bind
+        # a caller's context to a persistent screen or its other peers.
+        if isinstance(carrier, dict) and isinstance(carrier.get("traceparent"), str):
+            result["_otel"] = [
+                {
+                    "name": "besprited.gateway.control",
+                    "spanId": secrets.token_hex(8),
+                    "startTimeUnixNano": str(start),
+                    "endTimeUnixNano": str(time.time_ns()),
+                }
+            ]
+        return web.json_response(result)
+
     key = data["frontend"]
     s = screens.get(key)
     if not s or s.ws.closed:
@@ -73,7 +91,7 @@ async def control(request):
     action = data["action"]
     if action == "disconnect":
         await s.expire()
-        return web.json_response({"disconnected": True})
+        return reply({"disconnected": True})
     doc = data["document"]
     if action == "close":
         await s.remove(doc)
@@ -114,12 +132,12 @@ async def control(request):
         )
     else:
         raise web.HTTPBadRequest()
-    return web.json_response(
-        {"frontend": s.key, "documents": [g["name"] for g in s.docs.values()]}
-    )
+    return reply({"frontend": s.key, "documents": [g["name"] for g in s.docs.values()]})
 
 
 async def relay(src, dst):
+    # Preserve per-message _otel carriers and reply records verbatim. HTTP
+    # upgrade headers belong to the connection, not individual operations.
     async for msg in src:
         if msg.type == WSMsgType.TEXT:
             await dst.send_str(msg.data)

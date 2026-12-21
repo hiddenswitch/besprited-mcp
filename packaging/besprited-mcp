@@ -5,6 +5,9 @@ art=$(realpath "${BESPRITED_ART:-$PWD}")
 state=${XDG_STATE_HOME:-$HOME/.local/state}/besprited/container
 mkdir -m 700 -p "$state"
 extra=()
+for key in OTEL_EXPORTER_OTLP_TRACES_ENDPOINT OTEL_EXPORTER_OTLP_ENDPOINT BESPRITED_OTEL_INLINE TRACEPARENT TRACESTATE BAGGAGE; do
+  if [[ -n "${!key:-}" ]]; then extra+=(-e "$key"); fi
+done
 if [[ -n "${BESPRITED_CONTROL:-}" ]]; then
   [[ -S "$BESPRITED_CONTROL" ]] || { echo "Expected a Besprited control socket" >&2; exit 1; }
   extra+=(--mount "type=bind,source=$BESPRITED_CONTROL,target=/control.sock" -e BESPRITED_CONTROL=/control.sock)

@@ -1,3 +1,4 @@
+import { requestTrace } from "./telemetry";
 import { request } from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -14,7 +15,7 @@ interface Ticket {
   token: string;
 }
 
-export function localBackend(web?: string): BespritedMcpBackend {
+export function localBackend(web = process.env.BESPRITED_DIR): BespritedMcpBackend {
   const root = path.resolve(process.env.BESPRITED_ROOT || path.join(__dirname, "../../Besprited"));
   const runtime = path.resolve(__dirname, "../.local-runtime");
   const installed = path.join(runtime, "besprited-document-server");
@@ -47,6 +48,7 @@ export function localBackend(web?: string): BespritedMcpBackend {
       throw new Error("Build besprited-document-server or set BESPRITED_WORKER to its executable");
     });
     return new Promise((resolve, reject) => {
+      const trace = requestTrace();
       const child = execFile(
         process.env.BESPRITED_PYTHON || "python3",
         ["-B", launcher],
@@ -55,6 +57,7 @@ export function localBackend(web?: string): BespritedMcpBackend {
           if (err) return reject(new Error(stderr.trim().split("\n").at(-1) || err.message));
           try {
             const result = JSON.parse(out);
+            trace?.collect(result);
             if (readOnly && result.readOnly !== true)
               return reject(new Error("This document launcher does not support read-only access."));
             resolve(result);
@@ -67,6 +70,7 @@ export function localBackend(web?: string): BespritedMcpBackend {
       child.stdin?.end(
         JSON.stringify({
           file,
+          _otel: trace?.carrier,
           worker,
           bundle: bundle && path.resolve(bundle),
           bridge: path.join(__dirname, "browser.js"),
@@ -117,7 +121,8 @@ export function localBackend(web?: string): BespritedMcpBackend {
       return mount(file, { width, height });
     },
     frontend: socketPath && existsSync(socketPath) ? async (frontend, action, readOnly) => {
-      const body: Record<string, unknown> = { frontend, action };
+      const trace = requestTrace();
+      const body: Record<string, unknown> = { frontend, action, _otel: trace?.carrier };
       if (action !== "disconnect") {
         const { file, origin, document } = target();
         body.document = document;
@@ -139,8 +144,13 @@ export function localBackend(web?: string): BespritedMcpBackend {
           res.on("error", reject);
           res.on("end", () => {
             if (res.statusCode !== 200) return reject(new Error(text || "Screen unavailable"));
-            try { resolve(JSON.parse(text)); }
-            catch { reject(new Error("Invalid frontend response")); }
+            try {
+              const result = JSON.parse(text);
+              trace?.collect(result);
+              resolve(result);
+            } catch {
+              reject(new Error("Invalid frontend response"));
+            }
           });
         });
         req.on("error", reject);
@@ -172,6 +182,22 @@ export function localBackend(web?: string): BespritedMcpBackend {
         });
       }
       return { joinUrl, launchRequested, backend: origin, document: t.document };
+    },
+    async connectWidget(options) {
+      const readOnly = options?.readOnly === true;
+      const { file, origin, document } = target();
+      const t = await ticket(file, true, undefined, readOnly);
+      if (t.origin !== origin || t.document !== document)
+        throw new Error("Document service restarted. Reopen the file first.");
+      return {
+        backend: origin,
+        wsPath: "/documents" as const,
+        document: t.document,
+        token: t.token,
+        name: path.basename(file),
+        filePath: file,
+        readOnly,
+      };
     },
     async getStatus() {
       if (!current) return { open: false };

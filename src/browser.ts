@@ -922,7 +922,9 @@ export function openDocumentTransport(
   onChange: (change: DocumentCommit) => void | Promise<void>,
   onDisconnect: (error: Error) => void,
   headless = false,
+  trace?: () => { carrier: object; collect: (reply: Record<string, unknown>) => void } | undefined,
 ) {
+  let joining = trace?.();
   const url = new URL(endpoint.url);
   if (
     url.protocol !== "wss:" &&
@@ -968,7 +970,7 @@ export function openDocumentTransport(
   }
   const pending = new Map<
     string,
-    { wire: string; resolve: (reply: DocumentReply) => void; reject: (err: Error) => void }
+    { wire: string; collect?: (reply: Record<string, unknown>) => void; resolve: (reply: DocumentReply) => void; reject: (err: Error) => void }
   >();
   let resolveJoin: (j: DocumentJoin) => void;
   let rejectJoin: (err: Error) => void;
@@ -1022,6 +1024,7 @@ export function openDocumentTransport(
       ws.send(
         JSON.stringify({
           version: 1,
+          _otel: joining?.carrier,
           document: endpoint.document,
           token: endpoint.token,
           verified: true,
@@ -1065,6 +1068,8 @@ export function openDocumentTransport(
             return;
           }
           if (data.type === "joined" && !connected) {
+            joining?.collect(data);
+            joining = undefined;
             clearTimeout(timer);
             const resuming = !!generation;
             if (resuming) {
@@ -1107,6 +1112,7 @@ export function openDocumentTransport(
           } else if (data.type === "reply" && connected) {
             const p = pending.get(data.id);
             pending.delete(data.id);
+            p?.collect?.(data);
             if (data.error && Number.isSafeInteger(data.recoveryRevision))
               p?.reject(new DocumentUndoConflict(data.error, data.recoveryRevision, data.frame, data.conflictRanges));
             else if (data.error && Array.isArray(data.conflictRanges))
@@ -1154,7 +1160,8 @@ export function openDocumentTransport(
         if (closed || !generation) return reject(new Error("Document offline"));
         if (pending.has(id) || pending.size >= 64)
           return reject(new Error("Document request queue full or duplicate ID"));
-        const wire = JSON.stringify({ ...intent, id, base, generation, dependencies });
+        const context = trace?.();
+        const wire = JSON.stringify({ ...intent, id, base, generation, dependencies, _otel: context?.carrier });
         const timeout = setTimeout(() => {
           // Expire this operation without abandoning the verified replica.
           // Never resend an expired mutation. Its receipt may still arrive.
@@ -1163,7 +1170,7 @@ export function openDocumentTransport(
           if (connected && socket.readyState === WebSocket.OPEN) socket.close();
         }, 30000);
         pending.set(id, {
-          wire,
+          wire, collect: context?.collect,
           resolve: (r) => {
             clearTimeout(timeout);
             resolve(r);

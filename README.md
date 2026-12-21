@@ -293,3 +293,66 @@ Use `expectedRevision` to require an exact revision or `minimumRevision` to requ
 Shared guards check the authoritative document. On a shared save, `saved` identifies the exported revision and `revision` identifies the returned image, which may include subsequent edits. Standalone guards check the host's checkpoint revision before execution. Unsaved local gestures do not advance that counter. Use shared mode for concurrent work requiring edit-level checks.
 
 The watch host assigns a revision on the first successful checkpoint per mount. Later identical saves still write the file and keep the revision. Comparison includes hidden pixels, palette indices, metadata and layer structure, ignoring zlib encoding differences in ordinary compressed cels. Unsupported formats and comparisons exceeding 64 MiB of inflation conservatively advance the revision. Capture and preview do not save. Watch revisions track checkpoints, so avoid overlapping manual input with reviewed paint. Shared mode uses the authoritative document revision.
+
+## Workshop widgets and tracing (v0.4.0)
+
+Open or create a document with the local backend. Call `besprited_connect_widget`
+with `{"readOnly":true}` for a viewer or `{"readOnly":false}` for an editor
+(the default). In Node, use `await localBackendInstance.connectWidget({readOnly:true})`
+on the same instance returned by `localBackend()`. The tool's `structuredContent`
+contains `{backend, wsPath, document, token, name, filePath, readOnly}`.
+The browser connects with subprotocol `besprited.v1` and sends the token in
+the join message. Treat the entire grant as private. Keep it out of model
+transcripts, URLs, logs and telemetry. A remote browser needs an authenticated
+relay to the exact granted loopback backend and `/documents` path. Never let
+a client choose the upstream URL. The service enforces viewer permissions.
+
+Use `ensureBespritedRuntimeWebBundle({directory, tarballPath})` from
+`@hiddenswitch/besprited-mcp/install` to extract the pinned shared editor.
+The helper verifies the Linux AMD64 archive checksum and embedded revision.
+In offline builds supply the checked archive via `tarballPath` or
+`BESPRITED_RUNTIME_TARBALL` and set `BESPRITED_DIR` to the extracted web directory.
+The helper installs web files only. The worker and web revision in
+`packaging/runtime.lock` predates tracing. Use the Docker image, point
+`BESPRITED_ROOT` to the fork at `packaging/server.lock`, or apply
+`sh packaging/install-server.sh /path/to/unpacked/runtime` during image build.
+The script verifies all three server files against `packaging/server.sha256`.
+Start fresh document services to pick up the Python changes.
+
+### Trace contract
+
+Set W3C fields on each JSON-RPC `tools/call` in `params._meta`, alongside
+`arguments`. Process defaults are `TRACEPARENT`, `TRACESTATE` and `BAGGAGE`.
+
+```json
+{
+  "traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+  "tracestate": "vendor=example",
+  "baggage": "enduser.id=user1,spellsource.project_id=p1,spellsource.thread_id=t1,spellsource.message_id=m1,spellsource.tool_call_id=c1",
+  "returnOtelSpans": true
+}
+```
+
+Only the five ID keys shown above become span attributes. Supply opaque,
+non-secret identifiers. Requests propagate their own carrier over the private
+launcher, gateway control socket and besprited.v1 messages. MCP assembles
+`besprited.mcp.paint` → `besprited.document.paint` → `besprited.worker.paint`
+and any sibling actions such as export and render. The gateway contributes
+`besprited.gateway.control` on successful pairing commands. A tool may have
+multiple same-named spans. Use span IDs to reconstruct the tree.
+
+* Inline mode (`returnOtelSpans:true` or `BESPRITED_OTEL_INLINE=1`) takes precedence.
+  It makes no collector request. `result._meta.otelSpans` is a flat array of OTLP
+  JSON Span objects with hex trace/span IDs, decimal nanosecond strings, typed
+  KeyValue attributes and numeric status codes. Relay as the `spans` array of
+  an OTLP scope. Preserve the incoming parent ID.
+* For direct export set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to the complete
+  URL or `OTEL_EXPORTER_OTLP_ENDPOINT` to the collector base URL. MCP posts
+  one OTLP/HTTP JSON batch per sampled call, appending `/v1/traces` only to
+  the base URL. Export is best effort with a 1.5 second timeout and no retries.
+  No endpoint is required in the Python service.
+* Without an endpoint or inline mode, no spans are exported. Unsampled W3C
+  parents suppress recording. Each call returns at most 512 child spans.
+  Fields include document ID, operation, revision, saved revision and pixel
+  count where available. Arguments, pixels, PNGs, grants, file paths and
+  error messages are excluded.

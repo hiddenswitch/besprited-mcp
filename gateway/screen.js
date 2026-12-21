@@ -20,8 +20,12 @@
     endpoints.delete(id);
     sessions.delete(id);
     tabs.splice(index, 1)[0].remove();
-    if (active !== id) return;
+    if (active !== id) {
+      syncEditorTabs();
+      return;
+    }
     active = undefined;
+    syncEditorTabs();
     if (tabs.length) select(tabs[Math.min(index, tabs.length - 1)]);
     else {
       revisions.hidden = copyButton.hidden = leave.hidden = true;
@@ -30,12 +34,13 @@
       notice.textContent = "Connected · waiting for MCP to open a document";
     }
   }
-  leave.onclick = () => {
-    const entry = sessions.get(active);
+  leave.onclick = () => closeFromEditor(active);
+  closeFromEditor = id => {
+    const entry = sessions.get(id);
     if ((!entry?.opened || entry.offline || entry.progress?.pending) &&
         !confirm("Edits may still be pending. Close this tab?")) return;
-    channel.send(active);
-    removeTab(active);
+    channel.send(id);
+    removeTab(id);
   };
   channel.onmessage = e => {
     const msg = JSON.parse(e.data);

@@ -95,6 +95,8 @@ async def control(request):
             s.expiry = asyncio.get_running_loop().call_later(
                 28800, lambda: asyncio.create_task(s.expire())
             )
+        if doc in s.docs and s.docs[doc]["readOnly"] != data.get("readOnly", False):
+            raise web.HTTPConflict(text="Close the tab before changing its access.")
         if doc not in s.docs:
             access = secrets.token_urlsafe(32)
             grant = {
@@ -104,6 +106,7 @@ async def control(request):
                 "name": data["name"],
                 "origin": data["origin"],
                 "token": data["token"],
+                "readOnly": data.get("readOnly", False),
             }
             grants[access] = s.docs[doc] = grant
         await s.ws.send_json(
@@ -212,7 +215,11 @@ def public():
                 "Cross-Origin-Embedder-Policy": "require-corp",
                 "Cross-Origin-Resource-Policy": "same-origin",
                 "Referrer-Policy": "no-referrer",
-                "Cache-Control": "private, no-store",
+                # Revalidate the shared editor bundle when another tab opens.
+                # The pairing page and live document grants are never cached.
+                "Cache-Control": "private, no-cache"
+                if path in assets
+                else "private, no-store",
                 "Strict-Transport-Security": "max-age=31536000",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'self'; connect-src 'self' wss://"

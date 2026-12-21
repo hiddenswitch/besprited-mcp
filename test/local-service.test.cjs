@@ -61,6 +61,14 @@ function client(t, dir, ...args) {
   call.end = () => proc.stdin.end();
   return call;
 }
+// Exercise messages from the active Besprited window, never the hidden host buttons.
+async function tabEvent(page, action, index) {
+  const id = await page.locator("[data-doc]").nth(index).getAttribute("data-doc");
+  const editor = await (await page.locator("iframe:visible").elementHandle()).contentFrame();
+  await editor.evaluate(({ action, id }) => {
+    parent.postMessage({type:"besprited-tab",action,id},location.origin);
+  }, { action, id });
+}
 test("local writers, editor tabs and independent clients", { timeout: 90000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || process.cwd(), "managed-"));
   const a = client(t, dir),
@@ -134,13 +142,17 @@ test("local writers, editor tabs and independent clients", { timeout: 90000 }, a
   assert.notEqual(next.backend, one.backend);
   const two = await b("open_browser", { launch: false });
   page.once("dialog", (dialog) => dialog.accept(two.joinUrl));
+  if (await page.locator("header[native]").count()) {
+    assert.equal(await page.locator("header").isVisible(),false);
+    await tabEvent(page, "menu", 0);
+  }
   await page.click("#join");
   await ready(page, 2, 0);
   await a("paint", paint(3, 1));
   await ready(watch, 1, 4);
   await b("paint", paint(4));
   await ready(page, 2, 1);
-  await page.locator("[data-doc]").first().click();
+  await tabEvent(page, "select", 0);
   await ready(page, 2, 4);
   const inspect = async (p) =>
     p.evaluate(async () => {
@@ -160,9 +172,19 @@ test("local writers, editor tabs and independent clients", { timeout: 90000 }, a
   await ready(watch, 1, 5);
   assert.equal((await a("status")).saved, 5);
   assert.equal((await b("status")).revision, 1);
-  await page.click("#leave");
+  await tabEvent(page, "close", 0);
   await ready(page, 1, 1);
   assert.deepEqual(await inspect(page), [0, 0, 0, 0, 255, 0]);
+  const reader = await browser.newPage();
+  const readOnly = await a("open_browser", {launch:false, readOnly:true});
+  await reader.goto(readOnly.joinUrl);
+  await ready(reader, 1, 5);
+  assert.equal(await reader.title(), "first.aseprite · Besprited");
+  assert.deepEqual(await reader.evaluate(() => {
+    const tab = sessions.get(active);
+    return [tab.canEdit, tab.canSave];
+  }), [false, false]);
+  await assert.rejects(reader.evaluate(() => sessions.get(active).session.submit({action:"save"})), /Export denied/);
   await browser.close();
   await a("paint", paint(6));
   assert.equal((await a("status")).saved, 6);
@@ -230,17 +252,23 @@ test("paired screen receives only selected files", {
   assert.equal(await page.locator("[data-doc]").count(), 0);
   const create = filePath => call("create", {filePath, width: 16, height: 16});
   await create("one.aseprite");
-  const {frontend} = await call("frontend", {frontend: code});
+  const {frontend} = await call("frontend", {frontend: code, readOnly:true});
+  await assert.rejects(call("frontend", {frontend}), /before changing/);
   await assert.rejects(call("frontend", {frontend: code}), /unavailable/);
   const ready = (count, rev) => page.waitForFunction(([n, r]) =>
     sessions.size === n && sessions.get(active)?.opened &&
     sessions.get(active).session.editor.getRevision() === r, [count, rev], {timeout: 20000});
   await ready(1, 0);
+  assert.equal(await page.title(), "one.aseprite · Besprited");
+  assert.equal(await page.locator("header").isVisible(), false);
+  assert.equal(await page.evaluate(() => sessions.get(active).canEdit), false);
   await call("paint", {frame: 0, layer: 0, pixels: [{x: 1, y: 2, rgba: [255, 0, 0, 255]}]});
   await ready(1, 1);
   await create("two.aseprite");
   await call("frontend", {frontend});
   await ready(2, 0);
+  assert.equal(await page.title(), "two.aseprite · Besprited");
+  assert.equal(await page.evaluate(() => sessions.get(active).canEdit), true);
   assert.equal(await spectator.locator("[data-doc]").count(), 0);
   await page.evaluate(async () => {
     const s = sessions.get(active).session;

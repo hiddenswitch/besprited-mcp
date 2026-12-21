@@ -32,11 +32,11 @@ To update, repeat the pull and restart the client. Set `BESPRITED_IMAGE` to pin 
 
 ## Paired browsers
 
-An optional [frontend gateway](gateway/README.md) lets a trusted local MCP operator assign documents to an HTTPS browser. Use `besprited_frontend` with a code supplied directly by the person at that screen. Each shared document grants edit and save access. Ordinary `besprited_open` and `besprited_create` calls remain private. The gateway runs separately on the MCP host.
+An optional [frontend gateway](gateway/README.md) lets a trusted local MCP operator assign documents to an HTTPS browser. Use `besprited_frontend` with a code supplied directly by the person at that screen. Use `readOnly:true` for a viewer. The default allows edits and saves. Ordinary `besprited_open` and `besprited_create` calls remain private. The gateway runs separately on the MCP host.
 
 ## Publication and rebuilds
 
-The Container workflow builds and smoke-tests both images on native GitHub runners. After publishing, it pulls the shared tag anonymously on each architecture and repeats the smoke test. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.2.0` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
+The Container workflow builds and smoke-tests both images on native GitHub runners. After publishing, it pulls the shared tag anonymously on each architecture and repeats the smoke test. On `main` it pushes `latest` and `sha-<full commit>` to GHCR. Version tags such as `v0.3.0` also publish the matching version. Check MCP tests the client and uploads an npm tarball. The image uses the SHA-256 checked runtime in [packaging/runtime.lock](packaging/runtime.lock).
 
 The [runtime releases](https://github.com/hiddenswitch/besprited-mcp/releases) include the corresponding Besprited source with its submodules and license. To upgrade the worker and editor together, run **Rebuild Besprited runtime** with a full [fork](https://github.com/hiddenswitch/forks-besprited) commit SHA. For a local rebuild run `packaging/build-runtime.sh /absolute/recursive/Besprited /absolute/build-cache` with a fresh writable cache. Publish the AMD64 runtime, source and SHA256SUMS from the release directory as `runtime-<fork SHA>`.
 
@@ -55,11 +55,11 @@ Start `node dist/cli.js` for stdio MCP. With `--file /absolute/path/art.aseprite
 | `besprited_capture_region` | `{"x":0,"y":0,"width":8,"height":8,"zoom":8}` |
 | `besprited_save` | `{}` |
 | `besprited_status` | `{}` |
-| `besprited_open_browser` | `{}` to request desktop launch or `{"launch":false}` for the URL only |
+| `besprited_open_browser` | `{}` to request desktop launch or `{"launch":false,"readOnly":true}` for a private viewer URL |
 
 Creation exclusively writes a one-frame transparent RGBA file with a single editable layer (1–4096 pixels per axis). Paths resolve from the MCP process directory. Open accepts existing regular .ase or .aseprite files. Symlink files and hard links are refused. Shared operations save **in place**. Successful MCP mutations also request export. Read `revision`, `saved` and `pending` to check browser edits. Use `expectedRevision` for guarded writes. Pixel annotations use ordinary shared layers. For a new file after the example paint, use `besprited_structure` with `{"kind":"add-layer","parent":-1,"after":0,"name":"Notes","expectedRevision":1}`, paint with `layerPath:"Notes"` and inspect with `besprited_review_notes`.
 
-Each stdio process targets one file. Opening a different file changes only that client. Other clients can open the original path and subscribe independently. Each browser call issues a separate author identity and returns a **private edit link** in `joinUrl`. Keep it out of logs, tickets and source control. On Linux with a desktop, `launchRequested` reports whether the OS opener started. Paste the link into a local browser if necessary. To combine documents, in an existing local editor click **Join another file** and paste the other file’s link. Each tab shows its backend port and maintains its own subscription. **Close tab** disconnects only that replica. Open a fresh link for each additional author or after expiry. Local URLs work on the same machine. For access from another device use the explicit authenticated remote service.
+Each stdio process targets one file. Opening a different file changes only that client. Other clients can open the original path and subscribe independently. Each browser call issues a separate author identity and returns a **private link** in `joinUrl`. Keep it out of logs, tickets and source control. On Linux with a desktop, `launchRequested` reports whether the OS opener started. Paste the link into a local browser if necessary. To combine documents, right-click the editor tab, choose **Join another file** and paste the other file’s link. Each Besprited tab shows the filename and its own storage and access icons. The linked nodes indicate a network document, the file icon indicates a local document, the pencil means writable and the lock means read-only. Close a tab with its × to disconnect just that replica. Open a fresh link for each additional author or after expiry. Local URLs work on the same machine. For access from another device use the explicit authenticated remote service.
 
 ### Native installation from source
 

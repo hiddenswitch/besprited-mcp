@@ -8,6 +8,7 @@ import { createDocumentBackend } from "./document-backend";
 import type { BespritedMcpBackend } from "./mcp";
 
 interface Ticket {
+  readOnly: boolean;
   origin: string;
   document: string;
   token: string;
@@ -36,6 +37,7 @@ export function localBackend(web?: string): BespritedMcpBackend {
     file: string,
     frontend: boolean,
     size?: { width: number; height: number },
+    readOnly = false,
   ): Promise<Ticket> {
     const launcher = path.join(root, "server/managed.py");
     await access(launcher).catch(() => {
@@ -52,7 +54,10 @@ export function localBackend(web?: string): BespritedMcpBackend {
         (err, out, stderr) => {
           if (err) return reject(new Error(stderr.trim().split("\n").at(-1) || err.message));
           try {
-            resolve(JSON.parse(out));
+            const result = JSON.parse(out);
+            if (readOnly && result.readOnly !== true)
+              return reject(new Error("This document launcher does not support read-only access."));
+            resolve(result);
           } catch {
             reject(new Error("Invalid document launcher response"));
           }
@@ -67,6 +72,7 @@ export function localBackend(web?: string): BespritedMcpBackend {
           bridge: path.join(__dirname, "browser.js"),
           actor: frontend ? "browser-" + randomUUID() : actor,
           frontend,
+          readOnly,
           ...size,
         }),
       );
@@ -110,13 +116,13 @@ export function localBackend(web?: string): BespritedMcpBackend {
     createFile(file, width, height) {
       return mount(file, { width, height });
     },
-    frontend: socketPath && existsSync(socketPath) ? async (frontend, action) => {
+    frontend: socketPath && existsSync(socketPath) ? async (frontend, action, readOnly) => {
       const body: Record<string, unknown> = { frontend, action };
       if (action !== "disconnect") {
         const { file, origin, document } = target();
         body.document = document;
         if (action === "show") {
-          const grant = await ticket(file, true);
+          const grant = await ticket(file, true, undefined, readOnly);
           if (grant.origin !== origin || grant.document !== document)
             throw new Error("Document service changed. Reopen the file first.");
           Object.assign(body, grant, { name: path.basename(file) });
@@ -142,9 +148,9 @@ export function localBackend(web?: string): BespritedMcpBackend {
         req.end(JSON.stringify(body));
       });
     } : undefined,
-    async openBrowser(launch) {
+    async openBrowser(launch, readOnly) {
       const { file, origin } = target();
-      const t = await ticket(file, true);
+      const t = await ticket(file, true, undefined, readOnly);
       if (t.origin !== origin)
         throw new Error("Document service restarted. Reopen the file first.");
       const url = new URL("/local", origin);

@@ -1469,6 +1469,11 @@ export async function connectSharedIframe(
     initial: bytes,
     onOpenFailed: (message) => stop(new Error(message)),
     onDocumentIntent: (intent, rejectStroke) => {
+      if (intent.action === "save" ? !initial.rights.includes("export") : !initial.rights.includes("edit")) {
+        if (intent.action === "paint") rejectStroke();
+        onError(new Error("This document is read only"));
+        return;
+      }
       if (intent.action === "unsupported")
         onError(new Error("This tool is unavailable in a shared document"));
       // A rejected stroke gets no replica commit to replace the local preview.

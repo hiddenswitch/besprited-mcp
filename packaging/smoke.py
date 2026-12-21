@@ -38,7 +38,12 @@ with tempfile.TemporaryDirectory() as folder:
         assert status["saved"] == status["revision"] == 1
         editor = call(6, "open_browser", launch=False)["structuredContent"]
         assert editor["joinUrl"].startswith(editor["backend"] + "/local#")
-        for page in ("/local", "/bridge.js", "/besprited.html", "/besprited.wasm", "/besprited.data"):
+        reader = call(7, "open_browser", launch=False, readOnly=True)["structuredContent"]
+        assert reader["backend"] == editor["backend"] and reader["joinUrl"] != editor["joinUrl"]
+        for page in ("/local", "/besprited.js"):
+            with urllib.request.urlopen(editor["backend"] + page, timeout=10) as response:
+                assert b"bespritedSetTabs" in response.read(), page
+        for page in ("/bridge.js", "/besprited.html", "/besprited.wasm", "/besprited.data"):
             with urllib.request.urlopen(editor["backend"] + page, timeout=10) as response:
                 assert response.status == 200 and response.read(32), page
         proc.stdin.close()

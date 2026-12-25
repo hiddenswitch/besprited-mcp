@@ -3,12 +3,12 @@ Description=Paired Besprited frontend
 After=network-online.target
 
 [Service]
-WorkingDirectory=%h/Documents/worktrees-besprited/besprited-mcp
+WorkingDirectory=%h/.local/share/besprited-mcp
 EnvironmentFile=%h/.config/besprited/frontend.env
 RuntimeDirectory=besprited
 RuntimeDirectoryMode=0700
 Environment=BESPRITED_CONTROL=%t/besprited/control.sock
-ExecStart=%h/Documents/worktrees-besprited/besprited-mcp/.local-runtime/gateway-env/bin/python -B gateway/server.py
+ExecStart=%h/.local/share/besprited-mcp/.local-runtime/gateway-env/bin/python -B gateway/server.py
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

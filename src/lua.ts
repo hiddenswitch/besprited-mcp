@@ -35,7 +35,7 @@ export interface LuaReply {
 export const luaTool = {
   name: "besprited_lua",
   description:
-    "Run a Lua 5.4 drawing script on the current shared sprite as one undoable edit. Use app.activeSprite, app.activeImage, app.params, Color, Point, Image, print. MCP layer/frame indices start at 0, Lua frames at 1. Image coordinates are cel-local. No filesystem. Returns stdout, 8x composite and magenta diff of the requested frame. Set save=true to export to the current file.",
+    "Run a Lua 5.4 script on the open shared sprite as one atomic, undoable edit (best for ramp recoloring, quadrant mirroring, mask checks, or multi-frame/batch pixel ops — do NOT use scripted auto-ellipses or rasterized paths to fake hand-drawn 1x1 outlines, which create 2x2 blobs and L-corners). MCP layer/frame indices are 0-based; Lua frames/layer lists are 1-based; Image pixel coordinates are cel-local (subtract cel.position from canvas coords). No host filesystem access. Returns stdout, 8x composite, and 8x magenta diff; pass save:true or call besprited_save afterward to export to disk.",
   inputSchema: z.toJSONSchema(input),
 };
 const image = (data: string) => ({ type: "image", mimeType: "image/png", data });

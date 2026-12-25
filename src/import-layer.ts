@@ -59,7 +59,7 @@ export type ImportReply = Omit<LuaReply, "stdout" | "exports"> & {
 export const importTool = {
   name: "besprited_import_layer",
   description:
-    "Import one filePath, pngBase64 or rgbaBase64 into the open shared sprite as one undoable revision. Use native pixel coordinates, zero-based frame and layer, optional layerPath and exact colors on indexed sprites. Returns 8x composite and diff.",
+    "Import one filePath, pngBase64, or rgbaBase64 image into the open shared sprite as one atomic, undoable revision. Use for reference guides (prefer visible:false on a dedicated reference layer — never import downscaled/quantized AI images straight into production pixel art without hand-cleaning 1x1 outlines and indexed fills), external masks, or pre-verified pixel planes. Native pixel coordinates, 0-based frame/layer, exact palette colors on indexed sprites. Returns 8x composite and diff; set save:true or call besprited_save to export to disk.",
   inputSchema: z.toJSONSchema(importInput),
 };
 

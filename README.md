@@ -643,3 +643,64 @@ To blend a single half-transparent red pixel over an existing layer, use
   and web assets before importing. Older viewers cannot replay the new
   transaction. Allow 24 MiB request messages and large render/history
   responses through any WebSocket proxy.
+
+## Embeddable & Standalone Document Server (v0.8.0)
+
+`@hiddenswitch/besprited-mcp/server` and `@hiddenswitch/besprited-mcp/next`
+package the document server backend and pinned WebAssembly assets so they can
+be **launched standalone** or **mounted directly inside Next.js** (Pages Router,
+App Router, or custom Node HTTP server) with zero external WebSocket dependencies.
+
+### Standalone launch
+
+```sh
+# Via npm bin or the published GHCR container:
+npx @hiddenswitch/besprited-mcp besprited-server --port 18792 --file board=./Board.aseprite
+# Or using the same CLI / container entrypoint:
+node dist/cli.js serve --host 127.0.0.1 --port 18792 --file ./Board.aseprite
+```
+
+Exposes:
+- Static WASM editor assets at `/static/besprited/besprited.{html,js,wasm,data}` + `browser.js` with `COOP: same-origin`, configurable `COEP` (`credentialless` default, or `require-corp`), and `ETag` `304` support.
+- Authenticated session & short-lived WebSocket ticket API at `/api/besprited/session`.
+- `besprited.v1` WebSocket proxy at `/documents` (preserving upstream close codes `1008`/`1012`/`1013` and closing active sockets immediately on grant revocation).
+
+### Mounting inside Next.js
+
+```js
+// next.config.js
+const { withBesprited } = require("@hiddenswitch/besprited-mcp/next");
+module.exports = withBesprited(
+  { /* existing Next config */ },
+  { routes: ["/authoring/:path*"], coep: "credentialless" }
+);
+```
+
+```ts
+// lib/besprited.ts
+import { createBespritedServer } from "@hiddenswitch/besprited-mcp/server";
+
+export const besprited = createBespritedServer({
+  wsPath: "/api/besprited/ws",
+  assetPrefix: "/static/besprited",
+  sessionPath: "/api/besprited/session",
+  // Plug in RedisGrantStore for multi-replica deployments and resolveUpstream
+  // to bridge custom transports such as Kubernetes pods/exec WebSocket tunnels.
+  authenticate: async (req) => getUserIdFromCookies(req),
+  onRehydrate: async ({ sessionId, userSub }) => rehydrateGrant(sessionId, userSub),
+});
+```
+
+- **App Router / Pages Router asset serving** (no `public/` copying required):
+  `export const GET = createNextAssetHandler({ server: besprited }).appRoute;`
+- **Session / ticket endpoint**:
+  `export const { GET, POST } = createNextSessionHandler(besprited).appRoute;`
+- **Custom Node server WebSocket upgrade**:
+  `createBespritedNextServer({ nextApp, bespritedServer: besprited, port: 3000 })` (or `attachBespritedUpgrade(httpServer, besprited)` in `next dev`).
+
+### Pixel-art guides & L-corner audits
+
+- Built-in MCP resources now include `besprited://guides/drawing`, `besprited://guides/fixing`, and `besprited://guides/dimetric`, distilled from production pixel-art reviews.
+- `besprited_audit_outlines` and `besprited_preview_patch` (`audit`) now flag **L-corner ("tetromino")** doubled diagonal elbows (`lCorners`, amber overlay) alongside 2×2 blocks, isolated pixels, dangling ends, enclosed holes, leak paths, and diagonal strides.
+- `besprited_capture_region` accepts `frames: [0, 1, ...]` to assemble multi-frame animation contact sheets in one call.
+- `besprited-install <dir>` now installs the pinned shared runtime web bundle by default (`--legacy` retains the old zip installer).

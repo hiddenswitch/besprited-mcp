@@ -117,30 +117,36 @@ export interface BespritedMcpServerOptions {
 }
 
 const DEFAULT_INSTRUCTIONS = [
-  "Besprited pixel-art editor. When available, use besprited_open or besprited_create to select a file and besprited_open_browser for an optional private frontend.",
-  "1. Prefer non-mutating document inspection tools before editing: besprited_list_layers, besprited_capture_region (defaults to 8x nearest-neighbor zoom so pixel defects are clearly visible; coordinates stay native 1x), besprited_review_notes, besprited_probe_pixels, besprited_audit_outlines, besprited_inspect_fills, and besprited_validate_groups.",
-  "2. Use besprited_snapshot, besprited_preview_patch, and besprited_compare to preview alternatives in memory and verify exact changed pixel counts and per-layer changed bounds.",
-  "3. Apply focused 1x1 native-grid edits with besprited_paint (supports single layer/layerPath or multi-layer batches in a single undo step, plus expectedRevision stale-revision guard).",
-  "Use besprited_import_layer for PNG files, base64 PNGs or raw RGBA8 references. Supply expectedRevision and inspect the 8x composite before saving.",
-  "Use besprited_lua for scripted steps. Inspect the 8x composite and diff after each step. Use 1x coordinates and pass the returned revision as expectedRevision for the next step.",
-  "4. Revert cleanly with besprited_undo (and restore with besprited_redo). besprited_capture returns a shared document composite or the legacy editor viewport.",
-  "5. Read besprited://guides/drawing for Derek Yu pixel-art critique rules and besprited://guides/dimetric for 2:1 dimetric construction.",
+  "Besprited pixel-art editor. Use besprited_open or besprited_create to select a file, besprited_open_browser for a local viewer/editor link, or besprited_frontend to show the file on a paired screen.",
+  "1. Read besprited://guides/drawing (strict 1x1 pixel-art passes and defect checklist), besprited://guides/fixing (artist Notes, surgical diffs, 9-slice/fonts/animations), and besprited://guides/dimetric (2:1 projection & three-quarter POV) before starting new art or major fixes.",
+  "2. Orient without mutating: call besprited_list_layers first to get revision, indexed/transparentIndex, and exact layer paths. Call besprited_review_notes whenever the artist circled, arrowed, or redlined feedback on Notes. Always inspect art with besprited_capture_region at BOTH 8x nearest-neighbor (vision models miss 1px defects at 1x) AND 1x / target display crop — never rely on whole-canvas besprited_capture alone to judge outlines.",
+  "3. Follow strict passes: 1x1 Outlines (no 2x2 line strokes, no L-corner/tetromino doubled diagonal turns, smooth curve run progressions, no rasterized auto-ellipses) -> Audit & Visual Check -> Continuous Backing Flats -> Selective Outlines (exterior Ink vs darker material-ramp interior seams or lit lips) -> Directional Form Shading (no pillow shading) -> Restrained Adjacent-Tone Dithering (off tiny focal features).",
+  "4. Never paint blind: preview edits in besprited_preview_patch (with audit:{layers,inks} across combined outline layers, whole:false + named display crops on large canvases), inspect every returned 8x BEFORE|AFTER|DIFF sheet, then commit the exact reviewed patch with besprited_paint({previewId}). On indexed sprites pass exact paletteIndex (transparentIndex to erase) and compact [x,y] pairs with batch defaults.",
+  "5. Use besprited_copy_region to reuse approved sprites across shared documents instead of redrawing. Keep imported AI/concept references on a hidden layer via besprited_import_layer. Use besprited_lua for controlled transforms (remember: MCP frames are 0-based, Lua frames 1-based, Image coords cel-local). Revert bad passes cleanly with besprited_undo rather than painting over damage. In shared mode, call besprited_save (or save:true) once verified to export to disk.",
 ].join("\n");
 
 const GUIDE_RESOURCES = [
   {
     uri: "besprited://guides/drawing",
-    name: "Drawing from references in Besprited",
+    name: "Drawing pixel art in Besprited",
     description:
-      "Derek Yu pixel-art basics, common mistakes, and 1x1 native-grid live capture/paint/undo loop.",
+      "Strict 1x1 pixel-art passes, Derek Yu defect rules (no 2x2 strokes or L-corners, selective outlines, form shading, dithering), and the preview -> paint -> 8x/1x verification loop.",
     mimeType: "text/markdown",
     file: "besprited-drawing.md",
+  },
+  {
+    uri: "besprited://guides/fixing",
+    name: "Reviewing critiques and making surgical pixel-art fixes",
+    description:
+      "Working through artist Notes (circles, arrows, redlines), surgical non-regressive diffs, cross-layer seam fixes, 9-slice UI, masks/lips, pixel fonts, and animation loops.",
+    mimeType: "text/markdown",
+    file: "besprited-fixing.md",
   },
   {
     uri: "besprited://guides/dimetric",
     name: "Drawing props and ground in 2:1 dimetric view",
     description:
-      "2:1 dimetric projection runs (|dx| = 2|dy|), seamless diamond tile masks, and plane separation.",
+      "Strict 2:1 projection strides (|dx| = 2|dy|), avoiding 45°/rotated boxes, seamless diamond tile masks, three-quarter overhead POV caps, and cast shadow separation.",
     mimeType: "text/markdown",
     file: "besprited-dimetric.md",
   },
@@ -267,7 +273,7 @@ const widgetTool = {
 };
 const copyTool = {
   name: "besprited_copy_region",
-  description: "Replace a rectangle in the current shared document with the visible composite of another authorized document, including transparent pixels. Use zero-based frames and layer. Both revisions are required. One undo step, up to 32,768 pixels. Call besprited_save separately to export.",
+  description: "Reuse approved sprites or components from another authorized shared document instead of redrawing them from scratch. Replaces a rectangle with the source visible composite (including transparent pixels; exact palette match required on indexed targets). Use zero-based frames and layer, with both revisions pinned. One undo step, up to 32,768 pixels. Call besprited_save separately to export.",
   inputSchema: z.toJSONSchema(regionCopySchema),
 };
 
@@ -275,7 +281,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_capture",
     description:
-      "Capture the current shared composite or legacy SDL editor viewport as a PNG without modifying the document. For clean pixel-art crops independent of editor viewport/panels, use besprited_capture_region.",
+      "Capture the whole shared composite (or legacy SDL editor viewport) as a PNG without modifying the document. Do NOT rely on this to inspect 1px outlines, jaggies, or L-corners — use besprited_capture_region at 8x nearest-neighbor zoom instead.",
     inputSchema: {
       type: "object",
       properties: readRevisions,
@@ -285,7 +291,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_capture_region",
     description:
-      "Non-mutating native sprite composite crop and labeled comparison sheet. Renders directly from the document independently of SDL viewport zoom/scroll/panels without saving, changing focus, or mutating layer visibility. Defaults to 8x nearest-neighbor integer zoom (bounded automatically to maxDimension with actualZoom metadata; source coordinates stay native 1x). Supports batch rects or layer-visibility variants on a labeled sheet.",
+      "Primary visual inspection tool (non-mutating). Renders crisp native sprite crops and labeled comparison sheets independently of editor zoom/panels without saving or toggling layer visibility. Defaults to 8x nearest-neighbor zoom so 2x2 blobs, L-corners, jaggies, stray pixels, and 1px holes are clearly visible; pair with zoom:1 / target display crop to verify silhouette, contrast, and value separation. Supports batch rects, layer-visibility variants, multi-frame animation contact sheets (frames:[0,1,...]), onlyLayers/excludeLayers isolation, and contrasting bgRgba backdrops.",
     inputSchema: {
       type: "object",
       properties: {
@@ -295,6 +301,13 @@ const TOOL_DESCRIPTORS = [
         width: { type: "integer", minimum: 1, description: "Native 1x crop width (defaults to remaining sprite width)." },
         height: { type: "integer", minimum: 1, description: "Native 1x crop height (defaults to remaining sprite height)." },
         frame: { type: "integer", minimum: 0, description: "Zero-based frame index (defaults to active frame)." },
+        frames: {
+          type: "array",
+          minItems: 1,
+          maxItems: 16,
+          items: { type: "integer", minimum: 0 },
+          description: "Optional list of zero-based frame indices to assemble into a labeled multi-frame animation contact sheet over (x,y,width,height).",
+        },
         zoom: {
           type: "integer",
           minimum: 1,
@@ -384,7 +397,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_review_notes",
     description:
-      "Non-mutating Notes review. Reads a hidden or visible annotation layer (default 'Notes') without modifying its visibility or pixels, clusters nearby annotations/circles (avoiding huge empty union boxes), and returns paired Clean vs Highlighted-Notes comparison crops at 8x nearest-neighbor zoom.",
+      "Call FIRST whenever an artist circled, arrowed, or redlined feedback on the document (non-mutating). Reads a hidden or visible annotation layer (default 'Notes') without modifying visibility or pixels, clusters nearby marks, and returns paired CLEAN | NOTES 8x crops. Inspect every cluster for circles (defects), arrows (move direction), and redline sketches (proportion intent), work through all clusters systematically, and leave Notes untouched unless asked.",
     inputSchema: {
       type: "object",
       properties: {
@@ -440,7 +453,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_probe_pixels",
     description:
-      "Non-mutating palette ASCII grid and per-pixel layer stack probe. Given (x, y, width, height), returns a compact text grid with absolute X/Y axes, transparency, palette legend, histogram, and off-palette detection. Given points:[[x,y],...], returns every contributing layer at each coordinate in bottom-to-top stacking order.",
+      "Exact coordinate, palette index, and layer-ownership debugger (non-mutating). Use points:[[x,y],...] to find which exact layer owns a stray pixel, doubled seam, or wrong palette slot in bottom-to-top stacking order. Use (x,y,width,height) for a compact ASCII palette grid with absolute X/Y rulers, palette legend, histogram, and off-palette detection.",
     inputSchema: {
       type: "object",
       properties: {
@@ -487,7 +500,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_audit_outlines",
     description:
-      "Non-mutating outline inspection on a layer or group (e.g. 'Interior outlines', 'Exterior outlines', or 'Interior outlines/In - Pasta'). Reports review-candidate coordinates for 2x2/3x2/2x3 blocks, isolated pixels, dangling tips, and optional horizontal mirror mismatches, with an 8x zoomed overlay PNG. Never auto-erases intentional details.",
+      "Non-mutating outline quality check on a single layer or group (e.g. 'Exterior outlines' or 'Interior outlines/In - Cup'). Run before filling and after outline fixes. Flags review candidates for 2x2/3x2/2x3 ink blocks, L-corner ('tetromino') doubled diagonal elbows, isolated pixels, dangling tips, and optional mirrorAxisX horizontal symmetry mismatches, with an 8x overlay PNG. To audit COMBINED outline layers for cross-layer doubled seams or verify diagonal strides and flood-fill leaks, use besprited_preview_patch with audit:{layers,inks,diagonals,interiors}.",
     inputSchema: {
       type: "object",
       required: ["targetLayer"],
@@ -514,7 +527,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_inspect_fills",
     description:
-      "Non-mutating connected-component and enclosed-hole analysis (4- or 8-connectivity) on a fill layer/group or filtered composite. Detects stray 1px..Npx fills, enclosed transparent holes, and component bounds/areas.",
+      "Non-mutating connected-component and enclosed-hole analysis (4- or 8-connectivity) on a fill layer/group or filtered composite. Run with outlines and Paper/background excluded to catch 1px transparent pinholes, stray specks, and missing backing coverage underneath outlines.",
     inputSchema: {
       type: "object",
       properties: {
@@ -539,7 +552,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_validate_groups",
     description:
-      "Non-mutating group and palette validation across the full document. Checks mutually exclusive outline ownership across outline groups (default ['Interior outlines', 'Exterior outlines']), backing-flat coverage with outlines and Paper locally excluded, forbidden palette index 0 on interior outlines, and exact palette membership.",
+      "Non-mutating full-document validation for layered sprites separating exterior vs interior outlines. Verifies mutually exclusive outline ownership across outline groups (default ['Interior outlines', 'Exterior outlines']), zero exterior Ink (palette index 0) on interior outlines, continuous backing-flat coverage underneath outlines (with outlines and Paper excluded), and exact palette membership.",
     inputSchema: {
       type: "object",
       properties: {
@@ -598,7 +611,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_preview_patch",
     description:
-      "Pass paint batches or pixels for a revision-bound previewId, nearest 8x dirty and 1x whole BEFORE/AFTER/DIFF sheets, optional named crops and selected-layer ink audit. Apply with besprited_paint({previewId}). Legacy edits or variants compare in memory.",
+      "Preferred pre-flight review gate BEFORE besprited_paint (non-mutating). Pass paint batches/pixels (prefer compact [x,y] pairs with batch paletteIndex on indexed sprites) to get a revision-bound previewId, 8x nearest-neighbor BEFORE|AFTER|DIFF of the edited region, optional 1x whole (set whole:false on large canvases like 1280x720 to save tokens), optional named display crops (e.g. phone viewport), and combined-layer ink audit (red=2x2 blocks, amber=L-corners, magenta=isolated, orange=dangling ends, cyan=enclosed holes, pink=leak path, green=diagonal stride deviations). Visually verify every sheet, then commit with besprited_paint({previewId}).",
     inputSchema: {
       type: "object",
       properties: {
@@ -676,7 +689,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_list_layers",
     description:
-      "List the full nested layer and layer-group hierarchy of the open .ase/.aseprite document, including post-order layer indices, slash-separated group paths (e.g. 'Interior outlines/In - Board'), visibility, lock, and collapse state.",
+      "Call BEFORE any paint, preview, or structural edit (non-mutating). Returns the current revision, indexed mode and transparentIndex, and the full nested layer/group tree with post-order indices, slash-separated layerPaths (e.g. 'Interior outlines/In - Board'), visibility, lock, and collapse state. Reuse existing approved layers and keep hidden guide/alternate layers intact.",
     inputSchema: {
       type: "object",
       properties: readRevisions,
@@ -686,7 +699,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_paint",
     description:
-      "Paint source pixels on the open .ase/.aseprite document in a single transactional undo step, persist the layered file, and return the live SDL viewport PNG. Use previewId alone to apply a reviewed patch, pixels for one layer or batches for multiple layers. Supply exact rgba or paletteIndex at tool, batch or pixel level. Set expectedRevision to guard against stale edits.",
+      "Apply 1x1 native-grid pixel edits in one atomic, undoable step. Prefer calling with previewId alone from besprited_preview_patch so every edit is visually verified at 8x and revision-locked first. Keep all related changes for one fix in one multi-layer batches call using compact [x,y] pairs with batch-level paletteIndex (preferred on indexed sprites; transparentIndex clears normal layers) or exact rgba. Pass expectedRevision to reject stale edits. In shared-document mode, call besprited_save afterward to export committed edits to disk.",
     inputSchema: {
       type: "object",
       properties: {
@@ -766,7 +779,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_set_layer_visibility",
     description:
-      "Toggle visibility, lock (editable), Timeline collapse state, or active selection on an image layer or layer group by layerPath (e.g. 'Exterior outlines' or 'Interior outlines/In - Board') or layer index, and return the updated live SDL viewport PNG.",
+      "Mutate layer/group visibility, lock (editable), Timeline collapse, or active selection by layerPath or layer index (default save:false). For non-mutating layer isolation peeks during review, prefer besprited_capture_region with onlyLayers/includeLayers/excludeLayers instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -809,7 +822,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_undo",
     description:
-      "Undo the last N transactional edits in Besprited, save the updated layered document, and return the live SDL viewport PNG.",
+      "Atomically revert the last N transactional edits (paint, Lua, import, or structure). Use this immediately when an edit introduces jaggies, doubled seams, or misplaced features rather than painting patchwork over damaged pixels. Call besprited_save in shared mode if exporting the reverted state.",
     inputSchema: {
       type: "object",
       properties: {
@@ -827,7 +840,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_redo",
     description:
-      "Redo the last N undone transactional edits in Besprited, save the updated layered document, and return the live SDL viewport PNG.",
+      "Re-apply the last N undone transactional edits in Besprited.",
     inputSchema: {
       type: "object",
       properties: {
@@ -845,7 +858,7 @@ const TOOL_DESCRIPTORS = [
   {
     name: "besprited_save",
     description:
-      "Explicitly trigger Besprited's native document Save / Save-Copy handshake and return the live SDL viewport PNG and saved revision.",
+      "Export the current committed revision to the target .ase/.aseprite file on disk and return the saved revision. Required after verified edits in shared-document mode (where paint/lua/import_layer commit to the live session journal without overwriting the file on disk until saved).",
     inputSchema: {
       type: "object",
       properties: readRevisions,
@@ -900,7 +913,7 @@ export class BespritedMcpServer {
     this.backend = options.backend;
     this.reviews = this.backend.reviews ?? new PatchReviews(this.backend);
     this.name = options.name ?? "besprited-mcp";
-    this.version = options.version ?? "0.7.2";
+    this.version = options.version ?? "0.8.0";
     this.captureMirrorPath = options.captureMirrorPath;
   }
 
@@ -1111,6 +1124,82 @@ export class BespritedMcpServer {
       ...(typeof args.skipBackground === "boolean" ? { skipBackground: args.skipBackground } : {}),
       ...(Array.isArray(args.bgRgba) ? { bgRgba: args.bgRgba } : {}),
     };
+
+    // Multi-frame animation contact sheet
+    if (Array.isArray(args.frames) && args.frames.length > 0) {
+      const frameList = args.frames.map((f) => {
+        if (typeof f !== "number" || !Number.isInteger(f) || f < 0) {
+          throw new Error("frames entries must be non-negative integers.");
+        }
+        return f;
+      });
+      const panels: SheetPanelInput[] = [];
+      let sourceRect: SourceRect = { x: 0, y: 0, width: 1, height: 1 };
+      let spriteWidth = 0;
+      let spriteHeight = 0;
+      for (const f of frameList) {
+        const result = await this.runInspect(
+          {
+            mode: "composite",
+            ...baseFilter,
+            frame: f,
+            ...(typeof args.x === "number" ? { x: args.x } : {}),
+            ...(typeof args.y === "number" ? { y: args.y } : {}),
+            ...(typeof args.width === "number" ? { width: args.width } : {}),
+            ...(typeof args.height === "number" ? { height: args.height } : {}),
+          },
+          revision === undefined ? bounds : { ...bounds, expectedRevision: revision }
+        );
+        if (started && result.mountId !== mountId)
+          throw new Error("Document changed during capture. Retry the entire sheet.");
+        mountId = result.mountId;
+        if ((started || revision !== undefined) && result.revision !== revision)
+          throw new Error("Revision changed during capture. Retry the entire sheet.");
+        if (bounds.minimumRevision !== undefined && (result.revision ?? -1) < bounds.minimumRevision)
+          throw new Error("Minimum revision unavailable");
+        revision = result.revision;
+        started = true;
+        sourceRect = result.data.rect as SourceRect;
+        spriteWidth = Number(result.data.spriteWidth ?? 0);
+        spriteHeight = Number(result.data.spriteHeight ?? 0);
+        panels.push({
+          label: `FRAME ${f}`,
+          rgba1x: result.raw,
+          width: sourceRect.width,
+          height: sourceRect.height,
+        });
+      }
+      const sheet = composeComparisonSheet(panels, {
+        requestedZoom,
+        layout:
+          args.layout === "horizontal" || args.layout === "vertical" || args.layout === "grid"
+            ? args.layout
+            : "horizontal",
+        maxDimension,
+      });
+      return {
+        isError: false,
+        content: [
+          { type: "image", data: sheet.pngBase64, mimeType: "image/png" },
+          {
+            type: "text",
+            text: `Rendered ${panels.length}-frame contact sheet (${frameList.join(",")}) over (${sourceRect.x},${sourceRect.y} ${sourceRect.width}x${sourceRect.height}) at ${sheet.actualZoom}x.`,
+          },
+        ],
+        structuredContent: {
+          revision,
+          spriteWidth,
+          spriteHeight,
+          frames: frameList,
+          sourceRect,
+          outputWidth: sheet.width,
+          outputHeight: sheet.height,
+          requestedZoom: sheet.requestedZoom,
+          actualZoom: sheet.actualZoom,
+          zoomReduced: sheet.zoomReduced,
+        },
+      };
+    }
 
     // Multi-rect or multi-variant sheet
     if (Array.isArray(args.rects) && args.rects.length > 0) {
@@ -1347,6 +1436,8 @@ export class BespritedMcpServer {
       target: notesLayer,
       ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
     });
+    const pinnedRevision = rawRes.revision;
+    const pinnedGuard = pinnedRevision !== undefined ? { expectedRevision: pinnedRevision } : undefined;
     const spriteWidth = Number(rawRes.data.spriteWidth ?? 0);
     const spriteHeight = Number(rawRes.data.spriteHeight ?? 0);
     const layerPath = String(rawRes.data.layerPath ?? notesLayer);
@@ -1371,25 +1462,31 @@ export class BespritedMcpServer {
 
     for (const cl of selected) {
       const r = cl.paddedRect;
-      const cleanRes = await this.runInspect({
-        mode: "composite",
-        x: r.x,
-        y: r.y,
-        width: r.width,
-        height: r.height,
-        excludeLayers: [layerPath],
-        ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
-      });
-      const notedRes = await this.runInspect({
-        mode: "composite",
-        x: r.x,
-        y: r.y,
-        width: r.width,
-        height: r.height,
-        includeLayers: [layerPath],
-        recolorLayers: [{ layer: layerPath, rgba: recolorRgba }],
-        ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
-      });
+      const cleanRes = await this.runInspect(
+        {
+          mode: "composite",
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          excludeLayers: [layerPath],
+          ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
+        },
+        pinnedGuard
+      );
+      const notedRes = await this.runInspect(
+        {
+          mode: "composite",
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          includeLayers: [layerPath],
+          recolorLayers: [{ layer: layerPath, rgba: recolorRgba }],
+          ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
+        },
+        pinnedGuard
+      );
 
       const sheet = composeComparisonSheet(
         [
@@ -1460,6 +1557,8 @@ export class BespritedMcpServer {
       typeof args.width === "number" &&
       typeof args.height === "number";
 
+    let pinnedRevision: number | undefined;
+
     if (hasGrid) {
       const compRes = await this.runInspect({
         mode: "composite",
@@ -1469,6 +1568,7 @@ export class BespritedMcpServer {
         width: args.width,
         height: args.height,
       });
+      pinnedRevision = compRes.revision;
       const rect = compRes.data.rect as SourceRect;
       const palette = (compRes.data.palette as RgbaTuple[]) ?? [];
       const grid = formatPaletteGrid(compRes.raw, rect, palette);
@@ -1500,11 +1600,14 @@ export class BespritedMcpServer {
     }
 
     if (Array.isArray(args.points) && args.points.length > 0) {
-      const probeRes = await this.runInspect({
-        mode: "probe-points",
-        ...filter,
-        points: args.points,
-      });
+      const probeRes = await this.runInspect(
+        {
+          mode: "probe-points",
+          ...filter,
+          points: args.points,
+        },
+        pinnedRevision !== undefined ? { expectedRevision: pinnedRevision } : undefined
+      );
       const probed = (probeRes.data.points as Array<Record<string, unknown>>) ?? [];
       structured.points = probed;
       const pointLines = probed.map((pt) => {
@@ -1549,6 +1652,8 @@ export class BespritedMcpServer {
       target: args.targetLayer,
       ...rectFilter,
     });
+    const pinnedGuard =
+      rawRes.revision !== undefined ? { expectedRevision: rawRes.revision } : undefined;
     const fullRect = rawRes.data.rect as SourceRect;
     const opaqueBounds = rawRes.data.opaqueBounds as SourceRect | null;
 
@@ -1571,19 +1676,25 @@ export class BespritedMcpServer {
       auditRect.height === fullRect.height
         ? rawRes.raw
         : (
-            await this.runInspect({
-              mode: "layer-raw",
-              target: args.targetLayer,
-              ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
-              ...auditRect,
-            })
+            await this.runInspect(
+              {
+                mode: "layer-raw",
+                target: args.targetLayer,
+                ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
+                ...auditRect,
+              },
+              pinnedGuard
+            )
           ).raw;
 
-    const compRes = await this.runInspect({
-      mode: "composite",
-      ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
-      ...auditRect,
-    });
+    const compRes = await this.runInspect(
+      {
+        mode: "composite",
+        ...(typeof args.frame === "number" ? { frame: args.frame } : {}),
+        ...auditRect,
+      },
+      pinnedGuard
+    );
 
     const report = analyzeOutlinePixels(subRaw, compRes.raw, auditRect, {
       ...(typeof args.mirrorAxisX === "number" ? { mirrorAxisX: args.mirrorAxisX } : {}),

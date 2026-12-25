@@ -156,6 +156,7 @@ async def document(request):
         protocols=("besprited.v1",), max_msg_size=64 << 20, heartbeat=25, compress=False
     )
     await ws.prepare(request)
+    close_code = 1008
     try:
         first = await ws.receive(timeout=8)
         if first.type != WSMsgType.TEXT or len(first.data) > 4096:
@@ -165,6 +166,7 @@ async def document(request):
         if not grant or grant["document"] != hello["document"]:
             return ws
         grant["peers"].add(ws)
+        close_code = 1000
         try:
             trace = TraceConfig()
             trace.on_request_redirect.append(reject_redirect)
@@ -188,12 +190,15 @@ async def document(request):
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
+                if peer.close_code and 1000 <= peer.close_code <= 4999 and peer.close_code not in (1005, 1006, 1015):
+                    close_code = peer.close_code
         finally:
             grant["peers"].discard(ws)
     except (ClientError, TimeoutError, KeyError, TypeError, ValueError, OSError):
-        pass
+        close_code = 1011
     finally:
-        await ws.close()
+        if not ws.closed:
+            await ws.close(code=close_code)
     return ws
 
 
@@ -260,6 +265,9 @@ async def main():
     gateway = web.AppRunner(public(), access_log=None)
     await admin.setup()
     await gateway.setup()
+    SOCKET.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if SOCKET.exists() or SOCKET.is_symlink():
+        SOCKET.unlink()
     await web.UnixSite(admin, str(SOCKET)).start()
     await web.TCPSite(
         gateway, os.environ["BESPRITED_BIND"], int(os.environ["BESPRITED_PORT"])

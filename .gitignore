@@ -19,5 +19,23 @@ dist/
 /inspection.d.ts
 /watchdog.js
 /watchdog.d.ts
+/local.js
+/local.d.ts
+/document-backend.js
+/document-backend.d.ts
+/server.js
+/server.d.ts
+/next.js
+/next.d.ts
+/telemetry.js
+/telemetry.d.ts
+/lua.js
+/lua.d.ts
+/import-layer.js
+/import-layer.d.ts
+/preview.js
+/preview.d.ts
+/ink-audit.js
+/ink-audit.d.ts
 
 /.local-runtime/

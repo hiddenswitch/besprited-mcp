@@ -8,4 +8,6 @@ export * from "./playwright";
 export * from "./mcp";
 export * from "./document-backend";
 export { localBackend } from "./local";
+export * from "./server";
+export * from "./next";
 export type { ImportRequest, ImportReply } from "./import-layer";

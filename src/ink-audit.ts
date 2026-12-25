@@ -61,9 +61,10 @@ export function auditInk(rgba: Uint8Array, rect: SourceRect, options: Options) {
     const color = Array.from(new Uint8Array(Uint32Array.of(ink).buffer));
     if (!color[3]) throw Error("Transparent pixels cannot define ink.");
     let pixels = 0;
-    const counts = { blocks2x2: 0, isolated: 0, ends: 0, holes: 0, leaks: 0, irregular: 0 };
+    const counts = { blocks2x2: 0, lCorners: 0, isolated: 0, ends: 0, holes: 0, leaks: 0, irregular: 0 };
     const samples: Record<keyof typeof counts, XY[]> = {
       blocks2x2: [],
+      lCorners: [],
       isolated: [],
       ends: [],
       holes: [],
@@ -87,6 +88,18 @@ export function auditInk(rgba: Uint8Array, rect: SourceRect, options: Options) {
         colors[i + w + 1] === ink
       )
         mark("blocks2x2", i, [255, 50, 35]);
+      const hasL = u > 0 && colors[i - 1] === ink;
+      const hasR = u + 1 < w && colors[i + 1] === ink;
+      const hasU = v > 0 && colors[i - w] === ink;
+      const hasD = v + 1 < h && colors[i + w] === ink;
+      const in2x2 =
+        (hasL && hasU && colors[i - w - 1] === ink) ||
+        (hasR && hasU && colors[i - w + 1] === ink) ||
+        (hasL && hasD && colors[i + w - 1] === ink) ||
+        (hasR && hasD && colors[i + w + 1] === ink);
+      if (!in2x2 && hasL !== hasR && hasU !== hasD) {
+        mark("lCorners", i, [255, 130, 0]);
+      }
       if (!u || !v || u === w - 1 || v === h - 1) continue; // unknown beyond crop
       let neighbors = 0;
       for (let r = -1; r <= 1; r++)

@@ -1,7 +1,7 @@
 {
   "name": "@hiddenswitch/besprited-mcp",
-  "version": "0.7.2",
-  "description": "Shared Besprited browser MessageChannel bridge, session broker, Playwright Unix-socket host, and MCP server for live .ase/.aseprite pixel editing",
+  "version": "0.8.0",
+  "description": "Shared Besprited document server, Next.js/framework mount adapters, browser MessageChannel bridge, session broker, Playwright host, and MCP server for live .ase/.aseprite pixel editing",
   "license": "MIT",
   "packageManager": "yarn@4.18.1",
   "repository": "https://github.com/hiddenswitch/besprited-mcp.git",
@@ -9,7 +9,8 @@
   "types": "./dist/index.d.ts",
   "bin": {
     "besprited-install": "./dist/install-cli.js",
-    "besprited-mcp": "./dist/cli.js"
+    "besprited-mcp": "./dist/cli.js",
+    "besprited-server": "./dist/server-cli.js"
   },
   "exports": {
     ".": {
@@ -47,6 +48,42 @@
     "./mcp": {
       "types": "./dist/mcp.d.ts",
       "default": "./dist/mcp.js"
+    },
+    "./local": {
+      "types": "./dist/local.d.ts",
+      "default": "./dist/local.js"
+    },
+    "./document-backend": {
+      "types": "./dist/document-backend.d.ts",
+      "default": "./dist/document-backend.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "default": "./dist/next.js"
+    },
+    "./telemetry": {
+      "types": "./dist/telemetry.d.ts",
+      "default": "./dist/telemetry.js"
+    },
+    "./lua": {
+      "types": "./dist/lua.d.ts",
+      "default": "./dist/lua.js"
+    },
+    "./import-layer": {
+      "types": "./dist/import-layer.d.ts",
+      "default": "./dist/import-layer.js"
+    },
+    "./preview": {
+      "types": "./dist/preview.d.ts",
+      "default": "./dist/preview.js"
+    },
+    "./ink-audit": {
+      "types": "./dist/ink-audit.d.ts",
+      "default": "./dist/ink-audit.js"
     }
   },
   "files": [
@@ -68,17 +105,37 @@
     "playwright.d.ts",
     "mcp.js",
     "mcp.d.ts",
+    "local.js",
+    "local.d.ts",
+    "document-backend.js",
+    "document-backend.d.ts",
+    "server.js",
+    "server.d.ts",
+    "next.js",
+    "next.d.ts",
+    "telemetry.js",
+    "telemetry.d.ts",
+    "lua.js",
+    "lua.d.ts",
+    "import-layer.js",
+    "import-layer.d.ts",
+    "preview.js",
+    "preview.d.ts",
+    "ink-audit.js",
+    "ink-audit.d.ts",
     "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/emit-root-subpaths.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "npm run build && node --test test/unit.test.cjs test/telemetry.test.cjs",
+    "test:unit": "npm run build && node --test test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs",
+    "test:server": "npm run build && node --test test/server.test.cjs",
     "test:workspace": "npm run build && node --test test/workspace.test.cjs",
+    "test:local": "npm run build && node --test test/local-service.test.cjs",
     "test:live": "npm run build && node --test test/live-browser-mcp.test.cjs",
     "test:watchdog": "npm run build && node --test test/watchdog.test.cjs",
     "test:acceptance": "npm run build && node --test test/art-inspection-acceptance.test.cjs",
-    "test": "npm run build && node --test test/unit.test.cjs test/telemetry.test.cjs test/live-browser-mcp.test.cjs test/watchdog.test.cjs"
+    "test": "npm run build && node --test test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/live-browser-mcp.test.cjs test/watchdog.test.cjs"
   },
   "dependencies": {
     "pngjs": "7.0.0",

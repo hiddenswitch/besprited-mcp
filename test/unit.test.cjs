@@ -1067,3 +1067,148 @@ test("ensureBespritedRuntimeWebBundle extracts and verifies runtime tar.gz web a
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }
 });
+
+test("auditInk and analyzeOutlinePixels detect L-corners without double-counting 2x2 blocks", () => {
+  const { auditInk } = require("../ink-audit.js");
+  const w = 8, h = 8;
+  const rgba = new Uint8Array(w * h * 4);
+  const ink = [53, 47, 68, 255];
+  const put = (x, y) => rgba.set(ink, (y * w + x) * 4);
+
+  // Clean diagonal step (no L-corners, no 2x2s): (1,1) -> (2,2) -> (3,3)
+  put(1, 1); put(2, 2); put(3, 3);
+  const clean = auditInk(rgba, { x: 0, y: 0, width: w, height: h }, { inks: [ink] });
+  assert.equal(clean.report[0].counts.blocks2x2, 0);
+  assert.equal(clean.report[0].counts.lCorners, 0);
+  const cleanOutline = pkg.analyzeOutlinePixels(rgba, rgba, { x: 0, y: 0, width: w, height: h });
+  assert.equal(cleanOutline.counts.blocks2x2, 0);
+  assert.equal(cleanOutline.counts.lCorners, 0);
+
+  // Add inner elbow at (2,1) creating an L-corner: (1,1)-(2,1)-(2,2)
+  put(2, 1);
+  const elbow = auditInk(rgba, { x: 0, y: 0, width: w, height: h }, { inks: [ink] });
+  assert.equal(elbow.report[0].counts.blocks2x2, 0);
+  assert.equal(elbow.report[0].counts.lCorners, 1);
+  assert.deepEqual(elbow.report[0].samples.lCorners, [[2, 1]]);
+  const elbowOutline = pkg.analyzeOutlinePixels(rgba, rgba, { x: 0, y: 0, width: w, height: h });
+  assert.equal(elbowOutline.counts.lCorners, 1);
+  assert.deepEqual(elbowOutline.candidates.lCorners, [{ x: 2, y: 1 }]);
+
+  // Fill (1,2) so (1,1)-(2,2) becomes a 2x2 block: should count as 2x2, NOT L-corners
+  put(1, 2);
+  const block = auditInk(rgba, { x: 0, y: 0, width: w, height: h }, { inks: [ink] });
+  assert.equal(block.report[0].counts.blocks2x2, 1);
+  assert.equal(block.report[0].counts.lCorners, 0);
+  const blockOutline = pkg.analyzeOutlinePixels(rgba, rgba, { x: 0, y: 0, width: w, height: h });
+  assert.equal(blockOutline.counts.blocks2x2, 1);
+  assert.equal(blockOutline.counts.lCorners, 0);
+});
+
+test("MCP server exposes fixing guide, multi-frame contact sheets, and pins revisions across multi-RPC inspections", async () => {
+  const seenInspects = [];
+  const server = new pkg.BespritedMcpServer({
+    backend: {
+      async executeOperation(action) {
+        if (action.action === "inspect-document") {
+          seenInspects.push(action);
+          const q = action.query || {};
+          if (q.mode === "layer-raw") {
+            const raw = new Uint8Array(4 * 4 * 4);
+            raw.set([255, 0, 0, 255], (1 * 4 + 1) * 4);
+            return {
+              png: "",
+              revision: 5,
+              data: {
+                spriteWidth: 4,
+                spriteHeight: 4,
+                frame: q.frame ?? 0,
+                rect: { x: 0, y: 0, width: 4, height: 4 },
+                opaqueBounds: { x: 1, y: 1, width: 1, height: 1 },
+                layerPath: "Notes",
+                visible: false,
+              },
+              rawBase64: Buffer.from(raw).toString("base64"),
+            };
+          }
+          if (q.mode === "probe-points") {
+            return {
+              png: "",
+              revision: 5,
+              data: { points: [{ x: 1, y: 1, compositeRgba: [255, 0, 0, 255], paletteIndex: 0, contributions: [] }] },
+            };
+          }
+          const rw = q.width ?? 4;
+          const rh = q.height ?? 4;
+          return {
+            png: "",
+            revision: 5,
+            data: {
+              spriteWidth: 4,
+              spriteHeight: 4,
+              frame: q.frame ?? 0,
+              rect: { x: q.x ?? 0, y: q.y ?? 0, width: rw, height: rh },
+              palette: [[255, 0, 0, 255]],
+            },
+            rawBase64: Buffer.alloc(rw * rh * 4, q.frame === 1 ? 200 : 100).toString("base64"),
+          };
+        }
+        return { png: "" };
+      },
+    },
+  });
+
+  // Guides include drawing, fixing, and dimetric
+  const resources = await server.handlePayload({ jsonrpc: "2.0", id: 1, method: "resources/list" });
+  const uris = resources.result.resources.map((r) => r.uri);
+  assert.ok(uris.includes("besprited://guides/drawing"));
+  assert.ok(uris.includes("besprited://guides/fixing"));
+  assert.ok(uris.includes("besprited://guides/dimetric"));
+
+  const fixingGuide = await server.handlePayload({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "resources/read",
+    params: { uri: "besprited://guides/fixing" },
+  });
+  assert.match(fixingGuide.result.contents[0].text, /L-corners/);
+  assert.match(fixingGuide.result.contents[0].text, /9-Slice/i);
+
+  // Multi-frame contact sheet
+  const framesRes = await server.handlePayload({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "besprited_capture_region",
+      arguments: { x: 0, y: 0, width: 4, height: 4, frames: [0, 1], zoom: 4 },
+    },
+  });
+  assert.equal(framesRes.result.isError, false);
+  assert.deepEqual(framesRes.result.structuredContent.frames, [0, 1]);
+  assert.equal(framesRes.result.content[0].type, "image");
+
+  // Revision pinning on besprited_review_notes
+  seenInspects.length = 0;
+  const notesRes = await server.handlePayload({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "besprited_review_notes", arguments: {} },
+  });
+  assert.equal(notesRes.result.isError, false);
+  assert.equal(seenInspects.length, 3);
+  assert.equal(seenInspects[1].expectedRevision, 5);
+  assert.equal(seenInspects[2].expectedRevision, 5);
+
+  // Revision pinning on besprited_probe_pixels (grid + points)
+  seenInspects.length = 0;
+  const probeRes = await server.handlePayload({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "besprited_probe_pixels", arguments: { x: 0, y: 0, width: 2, height: 2, points: [[1, 1]] } },
+  });
+  assert.equal(probeRes.result.isError, false);
+  assert.equal(seenInspects.length, 2);
+  assert.equal(seenInspects[1].expectedRevision, 5);
+});

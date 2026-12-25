@@ -13,6 +13,7 @@ import {
   type BespritedPlaywrightHost,
   launchBespritedPlaywrightHost,
 } from "./playwright";
+import { runStandaloneServerCli } from "./server-cli";
 
 interface ParsedCliArgs {
   mode: "mcp" | "watch";
@@ -244,7 +245,12 @@ async function runMcpStdio(opts: ParsedCliArgs): Promise<void> {
 }
 
 async function main() {
-  const opts = parseCliArgs(process.argv.slice(2));
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === "serve") {
+    await runStandaloneServerCli(rawArgs.slice(1));
+    return;
+  }
+  const opts = parseCliArgs(rawArgs);
   if (opts.mode === "watch") {
     await runWatchDaemon(opts);
   } else {

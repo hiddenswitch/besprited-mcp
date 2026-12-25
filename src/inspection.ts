@@ -671,6 +671,7 @@ export interface OutlineAuditReport {
     blocks2x2: number;
     blocks3x2: number;
     blocks2x3: number;
+    lCorners: number;
     isolatedPixels: number;
     danglingTips: number;
     mirrorMismatches: number;
@@ -679,6 +680,7 @@ export interface OutlineAuditReport {
     blocks2x2: Array<{ x: number; y: number }>;
     blocks3x2: Array<{ x: number; y: number }>;
     blocks2x3: Array<{ x: number; y: number }>;
+    lCorners: Array<{ x: number; y: number }>;
     isolatedPixels: Array<{ x: number; y: number }>;
     danglingTips: Array<{ x: number; y: number }>;
     mirrorMismatches: Array<{ x: number; y: number; mirrorX: number }>;
@@ -710,6 +712,7 @@ export function analyzeOutlinePixels(
   const blocks2x2: Array<{ x: number; y: number }> = [];
   const blocks3x2: Array<{ x: number; y: number }> = [];
   const blocks2x3: Array<{ x: number; y: number }> = [];
+  const lCorners: Array<{ x: number; y: number }> = [];
   const isolatedPixels: Array<{ x: number; y: number }> = [];
   const danglingTips: Array<{ x: number; y: number }> = [];
   const mirrorMismatches: Array<{ x: number; y: number; mirrorX: number }> = [];
@@ -717,6 +720,7 @@ export function analyzeOutlinePixels(
   let c2x2 = 0,
     c3x2 = 0,
     c2x3 = 0,
+    cLCorner = 0,
     cIso = 0,
     cTip = 0,
     cMirror = 0;
@@ -766,6 +770,21 @@ export function analyzeOutlinePixels(
         if (blocks2x3.length < cap) blocks2x3.push({ x: sx, y: sy });
       }
 
+      const hasL = at(dx - 1, dy) === 1;
+      const hasR = at(dx + 1, dy) === 1;
+      const hasU = at(dx, dy - 1) === 1;
+      const hasD = at(dx, dy + 1) === 1;
+      const in2x2 =
+        (hasL && hasU && at(dx - 1, dy - 1) === 1) ||
+        (hasR && hasU && at(dx + 1, dy - 1) === 1) ||
+        (hasL && hasD && at(dx - 1, dy + 1) === 1) ||
+        (hasR && hasD && at(dx + 1, dy + 1) === 1);
+      if (!in2x2 && hasL !== hasR && hasU !== hasD) {
+        cLCorner++;
+        if (lCorners.length < cap) lCorners.push({ x: sx, y: sy });
+        mark(dx, dy, [255, 130, 0, 255]);
+      }
+
       let neighbors8 = 0;
       for (let ny = -1; ny <= 1; ny++) {
         for (let nx = -1; nx <= 1; nx++) {
@@ -810,6 +829,7 @@ export function analyzeOutlinePixels(
       blocks2x2: c2x2,
       blocks3x2: c3x2,
       blocks2x3: c2x3,
+      lCorners: cLCorner,
       isolatedPixels: cIso,
       danglingTips: cTip,
       mirrorMismatches: cMirror,
@@ -818,6 +838,7 @@ export function analyzeOutlinePixels(
       blocks2x2,
       blocks3x2,
       blocks2x3,
+      lCorners,
       isolatedPixels,
       danglingTips,
       mirrorMismatches,

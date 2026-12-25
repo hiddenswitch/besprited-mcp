@@ -132,6 +132,7 @@
     "test:chaos": "npm run build && node --test test/chaos.test.cjs",
     "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs",
     "test:coverage:lcov": "npm run build && mkdir -p coverage && node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs",
+    "test:coverage:browser": "npm run build && node scripts/browser-coverage.mjs",
     "test:server": "npm run build && node --test test/server.test.cjs",
     "test:workspace": "npm run build && node --test test/workspace.test.cjs",
     "test:local": "npm run build && node --test test/local-service.test.cjs",

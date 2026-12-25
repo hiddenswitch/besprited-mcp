@@ -10,6 +10,7 @@ const { test } = require("node:test");
 const serverPkg = require("../server.js");
 const nextPkg = require("../next.js");
 const backendPkg = require("../document-backend.js");
+const serverCliPkg = require("../dist/server-cli.js");
 
 function makeFakeWebDir(rootDir) {
   const webDir = path.join(rootDir, "web");
@@ -359,6 +360,308 @@ test("createBespritedServer live end-to-end TCP WebSocket proxy against native d
     await srv.close();
     if (prevStateDir === undefined) delete process.env.BESPRITED_STATE_DIR;
     else process.env.BESPRITED_STATE_DIR = prevStateDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function createMockRedis(mode = "getdel") {
+  const data = new Map();
+  const ttls = new Map();
+  const base = {
+    data,
+    ttls,
+    async get(key) {
+      return data.has(key) ? data.get(key) : null;
+    },
+    async set(key, value, exMode, seconds) {
+      assert.equal(exMode, "EX");
+      assert.ok(seconds >= 1);
+      data.set(key, value);
+      ttls.set(key, seconds);
+      return "OK";
+    },
+    async del(...keys) {
+      let n = 0;
+      for (const k of keys) if (data.delete(k)) n++;
+      return n;
+    },
+  };
+  if (mode === "getdel") {
+    base.getdel = async (key) => {
+      const val = data.has(key) ? data.get(key) : null;
+      data.delete(key);
+      return val;
+    };
+  } else if (mode === "eval") {
+    base.eval = async (_script, numKeys, key) => {
+      assert.equal(numKeys, 1);
+      const val = data.has(key) ? data.get(key) : null;
+      data.delete(key);
+      return val;
+    };
+  }
+  return base;
+}
+
+test("RedisBespritedGrantStore covers TTLs, corrupt/expired records, GETDEL, Lua EVAL, and 16-way single-use TOCTOU", async () => {
+  for (const mode of ["getdel", "eval", "fallback"]) {
+    const redis = createMockRedis(mode);
+    const store = new serverPkg.RedisBespritedGrantStore(redis, { prefix: "test:besprited:" });
+
+    const now = Date.now();
+    const grant = {
+      id: "bwg_r1",
+      document: "doc-r1",
+      name: "Redis.aseprite",
+      upstreamUrl: "ws://127.0.0.1:1/documents",
+      token: "tok",
+      readOnly: false,
+      userSub: "alice",
+      createdAt: now,
+      expiresAt: now + 30_000,
+    };
+    await store.setGrant(grant);
+    assert.deepEqual(await store.getGrant("bwg_r1"), grant);
+    assert.ok(redis.ttls.get("test:besprited:grant:bwg_r1") >= 29);
+
+    // Corrupt JSON and expired grants are safely rejected & cleaned up
+    redis.data.set("test:besprited:grant:corrupt", "{not-json");
+    assert.equal(await store.getGrant("corrupt"), null);
+    await store.setGrant({ ...grant, id: "bwg_expired", expiresAt: now - 1000 });
+    assert.equal(await store.getGrant("bwg_expired"), null);
+
+    // Tickets: getTicket, expired cleanup, deleteTicket, and consumeTicket
+    const ticket = { ticket: "bwt_r1", grantId: "bwg_r1", userSub: "alice", expiresAt: now + 10_000 };
+    await store.setTicket(ticket);
+    assert.deepEqual(await store.getTicket("bwt_r1"), ticket);
+    const consumed = await store.consumeTicket("bwt_r1");
+    assert.deepEqual(consumed, ticket);
+    assert.equal(await store.consumeTicket("bwt_r1"), null);
+
+    redis.data.set("test:besprited:ticket:corrupt", "{bad");
+    assert.equal(await store.getTicket("corrupt"), null);
+    redis.data.set("test:besprited:ticket:corrupt2", "{bad");
+    assert.equal(await store.consumeTicket("corrupt2"), null);
+
+    await store.setTicket({ ticket: "bwt_exp", grantId: "bwg_r1", expiresAt: now - 500 });
+    assert.equal(await store.getTicket("bwt_exp"), null);
+    await store.setTicket({ ticket: "bwt_exp2", grantId: "bwg_r1", expiresAt: now - 500 });
+    assert.equal(await store.consumeTicket("bwt_exp2"), null);
+
+    await store.setTicket({ ticket: "bwt_del", grantId: "bwg_r1", expiresAt: now + 5000 });
+    await store.deleteTicket("bwt_del");
+    assert.equal(await store.getTicket("bwt_del"), null);
+    await store.deleteGrant("bwg_r1");
+    assert.equal(await store.getGrant("bwg_r1"), null);
+  }
+
+  // 16-way concurrent WebSocket upgrade stampede backed by RedisBespritedGrantStore (GETDEL)
+  const redis = createMockRedis("getdel");
+  const origGetdel = redis.getdel;
+  redis.getdel = async (key) => {
+    const val = await origGetdel(key);
+    await new Promise((r) => setTimeout(r, 8));
+    return val;
+  };
+  const store = new serverPkg.RedisBespritedGrantStore(redis);
+  let upstreamCount = 0;
+  const srv = serverPkg.createBespritedServer({
+    grantStore: store,
+    singleUseTickets: true,
+    wsPath: "/ws",
+    resolveUpstream() {
+      upstreamCount++;
+      let closeCb = () => {};
+      return {
+        sendText() {},
+        sendBinary() {},
+        close(c, r) {
+          closeCb(c ?? 1000, r ?? "");
+        },
+        onText() {},
+        onBinary() {},
+        onClose(cb) {
+          closeCb = cb;
+        },
+      };
+    },
+  });
+  const handle = await srv.listen({ port: 0 });
+  try {
+    const sealed = await srv.sealGrant({
+      document: "doc-redis-race",
+      name: "Race.aseprite",
+      upstreamUrl: "ws://127.0.0.1:1/documents",
+      token: "tok",
+    });
+    const minted = await srv.mintTicket(sealed.sessionId);
+    const wsUrl = `${handle.origin.replace(/^http/, "ws")}${minted.wsPath}`;
+    const outcomes = await Promise.all(
+      Array.from({ length: 16 }, () => {
+        return new Promise((resolve) => {
+          const ws = new WebSocket(wsUrl, ["besprited.v1"]);
+          let ok = false;
+          ws.addEventListener("open", () => {
+            ok = true;
+            ws.close(1000);
+            resolve(true);
+          });
+          ws.addEventListener("error", () => {
+            if (!ok) resolve(false);
+          });
+        });
+      })
+    );
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    assert.equal(upstreamCount, 1);
+  } finally {
+    await handle.close();
+    await srv.close();
+  }
+});
+
+test("runStandaloneServerCli parses flags, validates --coep, serves --json & text modes, and shuts down cleanly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-cli-test-"));
+  const webDir = makeFakeWebDir(tmpDir);
+  try {
+    assert.equal(await serverCliPkg.runStandaloneServerCli(["--help"]), null);
+    await assert.rejects(
+      () => serverCliPkg.runStandaloneServerCli(["--coep", "invalid-policy"]),
+      /Invalid --coep value/
+    );
+
+    const startedJson = await serverCliPkg.runStandaloneServerCli(
+      [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--ws-path",
+        "/custom-ws",
+        "--asset-prefix",
+        "/custom-assets",
+        "--session-path",
+        "/custom-session",
+        "--web-dir",
+        webDir,
+        "--coep",
+        "require-corp",
+        "--json",
+      ],
+      { registerSignalHandlers: false }
+    );
+    assert.ok(startedJson);
+    try {
+      const res = await fetch(`${startedJson.handle.origin}/custom-assets/besprited.wasm`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cross-origin-embedder-policy"), "require-corp");
+    } finally {
+      await startedJson.handle.close();
+      await startedJson.server.close();
+    }
+
+    const startedText = await serverCliPkg.runStandaloneServerCli(
+      ["--port", "0", "--web-dir", webDir, "--coep", "credentialless"],
+      { registerSignalHandlers: false }
+    );
+    assert.ok(startedText);
+    try {
+      const h = await fetch(`${startedText.handle.origin}/healthz`);
+      assert.equal(h.status, 200);
+    } finally {
+      await startedText.handle.close();
+      await startedText.server.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Next.js App Router & server HTTP error branches (400/403/404/405)", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-err-test-"));
+  const webDir = makeFakeWebDir(tmpDir);
+  const srv = serverPkg.createBespritedServer({ webDir });
+  const assetHandler = nextPkg.createNextAssetHandler({ server: srv });
+  const sessionHandler = nextPkg.createNextSessionHandler(srv, {
+    authenticateWebRequest: (req) => req.headers.get("x-user"),
+  });
+  try {
+    const a404 = await assetHandler.appRoute(
+      new Request("http://localhost:3000/static/besprited/missing.bin"),
+      { params: { file: "missing.bin" } }
+    );
+    assert.equal(a404.status, 404);
+
+    const s400 = await sessionHandler.appRoute.GET(
+      new Request("http://localhost:3000/api/besprited/session", { headers: { "x-user": "u1" } })
+    );
+    assert.equal(s400.status, 400);
+
+    const s404 = await sessionHandler.appRoute.GET(
+      new Request("http://localhost:3000/api/besprited/session?session=bwg_missing", { headers: { "x-user": "u1" } })
+    );
+    assert.equal(s404.status, 404);
+
+    const sealed = await srv.sealGrant({
+      document: "doc-e",
+      name: "E.aseprite",
+      upstreamUrl: "ws://127.0.0.1:1/documents",
+      token: "tok",
+      userSub: "u1",
+    });
+    const s403 = await sessionHandler.appRoute.GET(
+      new Request(`http://localhost:3000/api/besprited/session?session=${sealed.sessionId}`, {
+        headers: { "x-user": "u2" },
+      })
+    );
+    assert.equal(s403.status, 403);
+
+    const badJson = await sessionHandler.appRoute.POST(
+      new Request("http://localhost:3000/api/besprited/session", {
+        method: "POST",
+        headers: { "x-user": "u1" },
+        body: "{bad",
+      })
+    );
+    assert.equal(badJson.status, 400);
+
+    const badAction = await sessionHandler.appRoute.POST(
+      new Request("http://localhost:3000/api/besprited/session", {
+        method: "POST",
+        headers: { "x-user": "u1", "content-type": "application/json" },
+        body: JSON.stringify({ action: "unknown" }),
+      })
+    );
+    assert.equal(badAction.status, 400);
+
+    const revoke403 = await sessionHandler.appRoute.POST(
+      new Request("http://localhost:3000/api/besprited/session", {
+        method: "POST",
+        headers: { "x-user": "u2", "content-type": "application/json" },
+        body: JSON.stringify({ action: "revoke", sessionId: sealed.sessionId }),
+      })
+    );
+    assert.equal(revoke403.status, 403);
+
+    const revokeOk = await sessionHandler.appRoute.POST(
+      new Request("http://localhost:3000/api/besprited/session", {
+        method: "POST",
+        headers: { "x-user": "u1", "content-type": "application/json" },
+        body: JSON.stringify({ action: "revoke", sessionId: sealed.sessionId }),
+      })
+    );
+    assert.equal(revokeOk.status, 200);
+    assert.equal(await srv.getGrant(sealed.sessionId), null);
+
+    const m405 = await sessionHandler.appRoute.GET(
+      new Request("http://localhost:3000/api/besprited/session", {
+        method: "DELETE",
+        headers: { "x-user": "u1" },
+      })
+    );
+    assert.equal(m405.status, 405);
+  } finally {
+    await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

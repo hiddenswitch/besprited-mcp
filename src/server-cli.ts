@@ -2,7 +2,13 @@
 import path from "node:path";
 import { createBespritedServer, type BespritedCoepPolicy } from "./server";
 
-export async function runStandaloneServerCli(argv: string[]): Promise<void> {
+export async function runStandaloneServerCli(
+  argv: string[],
+  options: { registerSignalHandlers?: boolean } = {}
+): Promise<{
+  server: ReturnType<typeof createBespritedServer>;
+  handle: Awaited<ReturnType<ReturnType<typeof createBespritedServer>["listen"]>>;
+} | null> {
   let host = process.env.BESPRITED_HOST || "127.0.0.1";
   let port = Number(process.env.BESPRITED_PORT || "18792");
   let wsPath = process.env.BESPRITED_WS_PATH || "/documents";
@@ -62,7 +68,7 @@ export async function runStandaloneServerCli(argv: string[]): Promise<void> {
           "  --json                  Print startup metadata as JSON to stdout",
         ].join("\n")
       );
-      return;
+      return null;
     }
   }
 
@@ -99,13 +105,16 @@ export async function runStandaloneServerCli(argv: string[]): Promise<void> {
     }
   }
 
-  const shutdown = async () => {
-    await handle.close();
-    await bespritedServer.close();
-    process.exit(0);
-  };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  if (options.registerSignalHandlers !== false) {
+    const shutdown = async () => {
+      await handle.close();
+      await bespritedServer.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+  }
+  return { server: bespritedServer, handle };
 }
 
 if (require.main === module) {

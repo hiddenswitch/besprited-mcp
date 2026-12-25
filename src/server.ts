@@ -109,6 +109,122 @@ export class InMemoryBespritedGrantStore implements BespritedGrantStore {
   }
 }
 
+export interface RedisGrantClientLike {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, exMode: "EX", seconds: number): Promise<unknown>;
+  del(...keys: string[]): Promise<unknown>;
+  getdel?(key: string): Promise<string | null>;
+  eval?(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
+}
+
+const LUA_ATOMIC_GETDEL = "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]); end; return v";
+
+/**
+ * Multi-replica Redis-backed grant and WebSocket ticket store.
+ * Uses native Redis TTLs and atomic GETDEL (or Lua fallback) for single-use tickets,
+ * eliminating cross-pod TOCTOU races without building a custom database.
+ */
+export class RedisBespritedGrantStore implements BespritedGrantStore {
+  private readonly redis: RedisGrantClientLike;
+  private readonly prefix: string;
+
+  constructor(redis: RedisGrantClientLike, options: { prefix?: string } = {}) {
+    this.redis = redis;
+    this.prefix = (options.prefix ?? "besprited:server").replace(/:+$/, "");
+  }
+
+  private grantKey(id: string): string {
+    return `${this.prefix}:grant:${id}`;
+  }
+
+  private ticketKey(ticket: string): string {
+    return `${this.prefix}:ticket:${ticket}`;
+  }
+
+  private ttlSeconds(expiresAt: number): number {
+    return Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000));
+  }
+
+  async getGrant(id: string): Promise<BespritedGrant | null> {
+    const raw = await this.redis.get(this.grantKey(id));
+    if (!raw) return null;
+    try {
+      const grant = JSON.parse(raw) as BespritedGrant;
+      if (!grant || typeof grant.expiresAt !== "number" || grant.expiresAt <= Date.now()) {
+        await this.redis.del(this.grantKey(id));
+        return null;
+      }
+      return grant;
+    } catch {
+      return null;
+    }
+  }
+
+  async setGrant(grant: BespritedGrant): Promise<void> {
+    await this.redis.set(
+      this.grantKey(grant.id),
+      JSON.stringify(grant),
+      "EX",
+      this.ttlSeconds(grant.expiresAt)
+    );
+  }
+
+  async deleteGrant(id: string): Promise<void> {
+    await this.redis.del(this.grantKey(id));
+  }
+
+  async getTicket(ticket: string): Promise<BespritedTicket | null> {
+    const raw = await this.redis.get(this.ticketKey(ticket));
+    if (!raw) return null;
+    try {
+      const entry = JSON.parse(raw) as BespritedTicket;
+      if (!entry || typeof entry.expiresAt !== "number" || entry.expiresAt <= Date.now()) {
+        await this.redis.del(this.ticketKey(ticket));
+        return null;
+      }
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  async setTicket(ticket: BespritedTicket): Promise<void> {
+    await this.redis.set(
+      this.ticketKey(ticket.ticket),
+      JSON.stringify(ticket),
+      "EX",
+      this.ttlSeconds(ticket.expiresAt)
+    );
+  }
+
+  async deleteTicket(ticket: string): Promise<void> {
+    await this.redis.del(this.ticketKey(ticket));
+  }
+
+  async consumeTicket(ticket: string): Promise<BespritedTicket | null> {
+    const key = this.ticketKey(ticket);
+    let raw: unknown;
+    if (typeof this.redis.getdel === "function") {
+      raw = await this.redis.getdel(key);
+    } else if (typeof this.redis.eval === "function") {
+      raw = await this.redis.eval(LUA_ATOMIC_GETDEL, 1, key);
+    } else {
+      raw = await this.redis.get(key);
+      if (raw) await this.redis.del(key);
+    }
+    if (typeof raw !== "string" || !raw) return null;
+    try {
+      const entry = JSON.parse(raw) as BespritedTicket;
+      if (!entry || typeof entry.expiresAt !== "number" || entry.expiresAt <= Date.now()) {
+        return null;
+      }
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+}
+
 export interface BespritedUpstreamBridge {
   sendText(data: string): void;
   sendBinary(data: Buffer): void;

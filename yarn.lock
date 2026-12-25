@@ -23,6 +23,7 @@ __metadata:
   bin:
     besprited-install: ./dist/install-cli.js
     besprited-mcp: ./dist/cli.js
+    besprited-server: ./dist/server-cli.js
   languageName: unknown
   linkType: soft
 

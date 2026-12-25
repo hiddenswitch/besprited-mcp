@@ -50,6 +50,11 @@ export interface BespritedGrantStore {
   getTicket(ticket: string): Promise<BespritedTicket | null>;
   setTicket(ticket: BespritedTicket): Promise<void>;
   deleteTicket(ticket: string): Promise<void>;
+  /**
+   * Atomically fetch and remove a single-use ticket (e.g. Redis GETDEL).
+   * Prevents TOCTOU races when concurrent WebSocket upgrades present the same ticket.
+   */
+  consumeTicket?(ticket: string): Promise<BespritedTicket | null>;
 }
 
 export class InMemoryBespritedGrantStore implements BespritedGrantStore {
@@ -93,6 +98,14 @@ export class InMemoryBespritedGrantStore implements BespritedGrantStore {
 
   async deleteTicket(ticket: string): Promise<void> {
     this.tickets.delete(ticket);
+  }
+
+  async consumeTicket(ticket: string): Promise<BespritedTicket | null> {
+    const entry = this.tickets.get(ticket);
+    if (!entry) return null;
+    this.tickets.delete(ticket);
+    if (entry.expiresAt <= Date.now()) return null;
+    return entry;
   }
 }
 
@@ -978,13 +991,20 @@ export function createBespritedServer(
         return true;
       }
       if (ticketParam) {
-        const ticketRecord = await grantStore.getTicket(ticketParam);
+        let ticketRecord: BespritedTicket | null;
+        if (singleUseTickets) {
+          if (grantStore.consumeTicket) {
+            ticketRecord = await grantStore.consumeTicket(ticketParam);
+          } else {
+            ticketRecord = await grantStore.getTicket(ticketParam);
+            if (ticketRecord) await grantStore.deleteTicket(ticketParam);
+          }
+        } else {
+          ticketRecord = await grantStore.getTicket(ticketParam);
+        }
         if (!ticketRecord || ticketRecord.grantId !== grant.id) {
           writeHttpError(socket, 401, "Invalid Ticket");
           return true;
-        }
-        if (singleUseTickets) {
-          await grantStore.deleteTicket(ticketParam);
         }
       } else if (options.authenticate) {
         const userSub = await options.authenticate(req);
@@ -1013,6 +1033,22 @@ export function createBespritedServer(
     } catch {
       writeHttpError(socket, 502, "Upstream Unavailable");
       return true;
+    }
+
+    // Re-check grant validity after async upstream resolution to close revokeGrant TOCTOU races.
+    if (sessionId) {
+      const stillValid = await grantStore.getGrant(grant.id);
+      if (!stillValid) {
+        if (typeof upstreamTarget !== "string") {
+          try {
+            upstreamTarget.close(1008, "Grant revoked");
+          } catch {
+            // ignore
+          }
+        }
+        writeHttpError(socket, 401, "Session Revoked");
+        return true;
+      }
     }
 
     if (typeof upstreamTarget === "string") {

@@ -16,8 +16,13 @@ jobs:
       - run: npm install --global corepack
       - run: corepack yarn install --immutable
       - run: npm run typecheck
-      - run: npm run test:unit
+      - run: npm run test:coverage:lcov
       - run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: besprited-mcp-coverage
+          path: coverage/lcov.info
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: besprited-mcp-client

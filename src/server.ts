@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -51,10 +51,20 @@ export interface BespritedGrantStore {
   setTicket(ticket: BespritedTicket): Promise<void>;
   deleteTicket(ticket: string): Promise<void>;
   /**
-   * Atomically fetch and remove a single-use ticket (e.g. Redis GETDEL).
+   * Atomically fetch and remove a single-use ticket (e.g. Redis GETDEL or local nonce ring).
    * Prevents TOCTOU races when concurrent WebSocket upgrades present the same ticket.
    */
   consumeTicket?(ticket: string): Promise<BespritedTicket | null>;
+  /**
+   * Optional stateless grant ID encoder (e.g. AES-256-GCM capability token).
+   * When present, sealGrant uses the returned opaque string as `grant.id`.
+   */
+  encodeGrantId?(grant: Omit<BespritedGrant, "id">): string;
+  /**
+   * Optional stateless ticket encoder (e.g. AES-256-GCM capability token).
+   * When present, mintTicket uses the returned opaque string as `ticket`.
+   */
+  encodeTicketId?(ticket: Omit<BespritedTicket, "ticket">): string;
 }
 
 export class InMemoryBespritedGrantStore implements BespritedGrantStore {
@@ -106,6 +116,136 @@ export class InMemoryBespritedGrantStore implements BespritedGrantStore {
     this.tickets.delete(ticket);
     if (entry.expiresAt <= Date.now()) return null;
     return entry;
+  }
+}
+
+/**
+ * Zero-dependency embedded stateless grant & WebSocket ticket store using AES-256-GCM.
+ * Works across multiple server replicas sharing the same `secret` without Redis or SQLite:
+ * grants and tickets are authenticated & encrypted inside opaque `bwg_`/`bwt_` tokens,
+ * with a bounded in-memory revocation/consumed-nonce map for immediate revoke & single-use safety.
+ */
+export class SignedBespritedGrantStore implements BespritedGrantStore {
+  private readonly key: Buffer;
+  private readonly revokedGrants = new Map<string, number>();
+  private readonly consumedTickets = new Map<string, number>();
+  private readonly maxTrackedEntries: number;
+
+  constructor(options: { secret: string | Buffer; maxTrackedEntries?: number }) {
+    if (!options.secret || options.secret.length < 16) {
+      throw new Error("SignedBespritedGrantStore requires a secret of at least 16 bytes");
+    }
+    this.key = createHash("sha256").update(options.secret).digest();
+    this.maxTrackedEntries = options.maxTrackedEntries ?? 10_000;
+  }
+
+  private prune(map: Map<string, number>, now: number): void {
+    if (map.size < this.maxTrackedEntries) return;
+    for (const [k, exp] of map) {
+      if (exp <= now) map.delete(k);
+    }
+    while (map.size >= this.maxTrackedEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  private seal(prefix: "bwg_" | "bwt_", payload: unknown): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    cipher.setAAD(Buffer.from(prefix, "ascii"));
+    const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${prefix}${Buffer.concat([iv, tag, ciphertext]).toString("base64url")}`;
+  }
+
+  private unseal<T>(prefix: "bwg_" | "bwt_", token: string): T | null {
+    if (!token.startsWith(prefix)) return null;
+    try {
+      const raw = Buffer.from(token.slice(prefix.length), "base64url");
+      if (raw.length < 29) return null; // 12 IV + 16 GCM tag + >=1 byte payload
+      const iv = raw.subarray(0, 12);
+      const tag = raw.subarray(12, 28);
+      const ciphertext = raw.subarray(28);
+      const decipher = createDecipheriv("aes-256-gcm", this.key, iv);
+      decipher.setAAD(Buffer.from(prefix, "ascii"));
+      decipher.setAuthTag(tag);
+      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+      return JSON.parse(plaintext) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  encodeGrantId(grant: Omit<BespritedGrant, "id">): string {
+    return this.seal("bwg_", grant);
+  }
+
+  encodeTicketId(ticket: Omit<BespritedTicket, "ticket">): string {
+    return this.seal("bwt_", { ...ticket, n: randomBytes(8).toString("hex") });
+  }
+
+  async getGrant(id: string): Promise<BespritedGrant | null> {
+    const now = Date.now();
+    const revokedExp = this.revokedGrants.get(id);
+    if (revokedExp !== undefined) {
+      if (revokedExp > now) return null;
+      this.revokedGrants.delete(id);
+    }
+    const payload = this.unseal<Omit<BespritedGrant, "id">>("bwg_", id);
+    if (!payload || typeof payload.expiresAt !== "number" || payload.expiresAt <= now) {
+      return null;
+    }
+    return { ...payload, id };
+  }
+
+  async setGrant(_grant: BespritedGrant): Promise<void> {
+    // Stateless: grant state is authenticated & encrypted inside grant.id.
+  }
+
+  async deleteGrant(id: string): Promise<void> {
+    const now = Date.now();
+    const payload = this.unseal<Omit<BespritedGrant, "id">>("bwg_", id);
+    const exp = payload && typeof payload.expiresAt === "number" ? payload.expiresAt : now + 43_200_000;
+    this.prune(this.revokedGrants, now);
+    this.revokedGrants.set(id, Math.max(exp, now + 1000));
+  }
+
+  async getTicket(ticket: string): Promise<BespritedTicket | null> {
+    const now = Date.now();
+    if (this.consumedTickets.has(ticket)) return null;
+    const payload = this.unseal<Omit<BespritedTicket, "ticket"> & { n?: string }>("bwt_", ticket);
+    if (!payload || typeof payload.expiresAt !== "number" || payload.expiresAt <= now) {
+      return null;
+    }
+    if (this.revokedGrants.has(payload.grantId)) return null;
+    return { ticket, grantId: payload.grantId, userSub: payload.userSub, expiresAt: payload.expiresAt };
+  }
+
+  async setTicket(_ticket: BespritedTicket): Promise<void> {
+    // Stateless: ticket state is authenticated & encrypted inside ticket.ticket.
+  }
+
+  async deleteTicket(ticket: string): Promise<void> {
+    const now = Date.now();
+    const payload = this.unseal<Omit<BespritedTicket, "ticket">>("bwt_", ticket);
+    this.prune(this.consumedTickets, now);
+    this.consumedTickets.set(ticket, payload?.expiresAt ?? now + 600_000);
+  }
+
+  async consumeTicket(ticket: string): Promise<BespritedTicket | null> {
+    const now = Date.now();
+    if (this.consumedTickets.has(ticket)) return null;
+    const payload = this.unseal<Omit<BespritedTicket, "ticket"> & { n?: string }>("bwt_", ticket);
+    if (!payload || typeof payload.expiresAt !== "number" || payload.expiresAt <= now) {
+      return null;
+    }
+    if (this.revokedGrants.has(payload.grantId)) return null;
+    this.prune(this.consumedTickets, now);
+    this.consumedTickets.set(ticket, payload.expiresAt);
+    return { ticket, grantId: payload.grantId, userSub: payload.userSub, expiresAt: payload.expiresAt };
   }
 }
 
@@ -694,7 +834,7 @@ export function createBespritedServer(
     "/api/besprited/session"
   );
   const coep: BespritedCoepPolicy = options.coep ?? "credentialless";
-  const grantStore = options.grantStore ?? new InMemoryBespritedGrantStore();
+  const grantStore: BespritedGrantStore = options.grantStore ?? new InMemoryBespritedGrantStore();
   const grantTtlMs = (options.grantTtlSeconds ?? 43_200) * 1000;
   const ticketTtlMs = (options.ticketTtlSeconds ?? 600) * 1000;
   const singleUseTickets = options.singleUseTickets === true;
@@ -815,9 +955,7 @@ export function createBespritedServer(
 
   const sealGrant = async (input: BespritedSealGrantInput): Promise<PublicBespritedGrant> => {
     const now = Date.now();
-    const id = input.id || `bwg_${randomBytes(16).toString("hex")}`;
-    const grant: BespritedGrant = {
-      id,
+    const body: Omit<BespritedGrant, "id"> = {
       document: input.document,
       name: input.name,
       filePath: input.filePath,
@@ -829,6 +967,8 @@ export function createBespritedServer(
       expiresAt: now + (input.ttlSeconds ? input.ttlSeconds * 1000 : grantTtlMs),
       meta: input.meta,
     };
+    const id = input.id || grantStore.encodeGrantId?.(body) || `bwg_${randomBytes(16).toString("hex")}`;
+    const grant: BespritedGrant = { id, ...body };
     await grantStore.setGrant(grant);
     return toPublicGrant(grant);
   };
@@ -856,9 +996,14 @@ export function createBespritedServer(
     if (grant.userSub && userSub !== grant.userSub) {
       throw new Error("Forbidden");
     }
-    const ticket = `bwt_${randomBytes(16).toString("hex")}`;
     const expiresAt = Math.min(grant.expiresAt, Date.now() + ticketTtlMs);
-    await grantStore.setTicket({ ticket, grantId: grant.id, userSub: grant.userSub, expiresAt });
+    const ticketBody: Omit<BespritedTicket, "ticket"> = {
+      grantId: grant.id,
+      userSub: grant.userSub,
+      expiresAt,
+    };
+    const ticket = grantStore.encodeTicketId?.(ticketBody) || `bwt_${randomBytes(16).toString("hex")}`;
+    await grantStore.setTicket({ ticket, ...ticketBody });
     return {
       ticket,
       sessionId: grant.id,

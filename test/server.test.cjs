@@ -665,3 +665,96 @@ test("Next.js App Router & server HTTP error branches (400/403/404/405)", async 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("SignedBespritedGrantStore works statelessly across pods with zero Redis, rejects tampering, and blocks 16-way replay", async () => {
+  assert.throws(() => new serverPkg.SignedBespritedGrantStore({ secret: "too-short" }), /at least 16 bytes/);
+
+  const sharedSecret = "besprited-embedded-cluster-secret-key-2026";
+  // Simulate Pod A minting grant & ticket, and Pod B (completely separate store instance!) verifying & upgrading!
+  const podAStore = new serverPkg.SignedBespritedGrantStore({ secret: sharedSecret });
+  const podBStore = new serverPkg.SignedBespritedGrantStore({ secret: sharedSecret });
+  const wrongSecretStore = new serverPkg.SignedBespritedGrantStore({ secret: "different-secret-key-must-fail-000" });
+
+  let upstreamCount = 0;
+  const makeServer = (grantStore) =>
+    serverPkg.createBespritedServer({
+      grantStore,
+      singleUseTickets: true,
+      wsPath: "/ws",
+      resolveUpstream() {
+        upstreamCount++;
+        let closeCb = () => {};
+        return {
+          sendText(msg) {
+            // echo back to confirm live bridge
+          },
+          sendBinary() {},
+          close(c, r) {
+            closeCb(c ?? 1000, r ?? "");
+          },
+          onText() {},
+          onBinary() {},
+          onClose(cb) {
+            closeCb = cb;
+          },
+        };
+      },
+    });
+
+  const podA = makeServer(podAStore);
+  const podB = makeServer(podBStore);
+  const handleB = await podB.listen({ port: 0 });
+  try {
+    // Pod A seals a grant and mints a ticket (ZERO Redis / ZERO shared DB!)
+    const sealed = await podA.sealGrant({
+      document: "doc-stateless",
+      name: "Stateless.aseprite",
+      upstreamUrl: "ws://127.0.0.1:1/documents",
+      token: "upstream-secret-token",
+      userSub: "alice",
+    });
+    assert.match(sealed.sessionId, /^bwg_/);
+    const minted = await podA.mintTicket(sealed.sessionId, "alice");
+    assert.match(minted.ticket, /^bwt_/);
+
+    // Pod B decrypts & verifies the grant minted on Pod A!
+    const onPodB = await podB.getGrant(sealed.sessionId);
+    assert.ok(onPodB);
+    assert.equal(onPodB.document, "doc-stateless");
+    assert.equal(onPodB.token, "upstream-secret-token");
+
+    // Wrong secret or tampered ciphertext MUST be rejected
+    assert.equal(await wrongSecretStore.getGrant(sealed.sessionId), null);
+    assert.equal(await podBStore.getGrant(sealed.sessionId.slice(0, -2) + "AA"), null);
+    assert.equal(await podBStore.getTicket("bwt_invalid"), null);
+
+    // 16-way concurrent single-use WS upgrade stampede on Pod B using Pod A's ticket -> exactly 1 winner!
+    const wsUrl = `${handleB.origin.replace(/^http/, "ws")}${minted.wsPath}`;
+    const outcomes = await Promise.all(
+      Array.from({ length: 16 }, () => {
+        return new Promise((resolve) => {
+          const ws = new WebSocket(wsUrl, ["besprited.v1"]);
+          let ok = false;
+          ws.addEventListener("open", () => {
+            ok = true;
+            ws.close(1000);
+            resolve(true);
+          });
+          ws.addEventListener("error", () => {
+            if (!ok) resolve(false);
+          });
+        });
+      })
+    );
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    assert.equal(upstreamCount, 1);
+
+    // Local revocation immediately invalidates the grant
+    await podB.revokeGrant(sealed.sessionId);
+    assert.equal(await podB.getGrant(sealed.sessionId), null);
+  } finally {
+    await handleB.close();
+    await podA.close();
+    await podB.close();
+  }
+});

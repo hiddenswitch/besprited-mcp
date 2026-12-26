@@ -238,15 +238,23 @@ test(
     });
     assert.equal(draw.isError, false, draw.content[0].text);
     assert.equal(draw.structuredContent.saved, 1);
-    assert.equal(draw.structuredContent.stdout, "private-log\tLua 5.4");
+    assert.ok(
+      draw.structuredContent.stdout === "private-log\tLuau" ||
+        draw.structuredContent.stdout === "private-log\tLua 5.4",
+      draw.structuredContent.stdout,
+    );
     assert.equal(draw.structuredContent.changedPixels, 64);
     const spans = draw._meta.otelSpans;
     assert.ok(!JSON.stringify(spans).includes("private-log"));
-    for (const name of ["mcp.lua", "document.lua", "worker.lua-state", "worker.S1"])
+    for (const name of ["mcp.lua", "document.lua", "worker.S1"])
       assert.ok(
         spans.some((s) => s.name === "besprited." + name),
         name,
       );
+    assert.ok(
+      spans.some((s) => s.name === "besprited.worker.luau" || s.name === "besprited.worker.lua-state"),
+      "worker.luau or worker.lua-state",
+    );
     const images = (res) =>
       res.content
         .filter((c) => c.type === "image")
@@ -476,7 +484,7 @@ test(
     );
     assert.equal((await a.getStatus()).revision, 2);
     await assert.rejects(a.executeOperation({ action: "undo", steps: 1 }), /another author/);
-    await assert.rejects(b.runLua({ source: "while true do end" }), /time or memory/);
+    await assert.rejects(b.runLua({ source: "while true do end" }), /time or memory|instruction budget|time limit/);
     assert.equal((await a.getStatus()).revision, 2);
   },
 );

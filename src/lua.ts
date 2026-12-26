@@ -35,7 +35,7 @@ export interface LuaReply {
 export const luaTool = {
   name: "besprited_lua",
   description:
-    "Run a Lua 5.4 script on the open shared sprite as one atomic, undoable edit (best for ramp recoloring, quadrant mirroring, mask checks, or multi-frame/batch pixel ops — do NOT use scripted auto-ellipses or rasterized paths to fake hand-drawn 1x1 outlines, which create 2x2 blobs and L-corners). MCP layer/frame indices are 0-based; Lua frames/layer lists are 1-based; Image pixel coordinates are cel-local (subtract cel.position from canvas coords). No host filesystem access. Returns stdout, 8x composite, and 8x magenta diff; pass save:true or call besprited_save afterward to export to disk.",
+    "Run a sandboxed, resource-budgeted Luau script (Roblox Luau VM embedded in C++ with bit32, buffer, gradual types, and hard CPU/memory DoS caps) on the open shared sprite as one atomic, undoable edit (best for ramp recoloring, quadrant mirroring, mask checks, or multi-frame/batch pixel ops — do NOT use scripted auto-ellipses or rasterized paths to fake hand-drawn 1x1 outlines, which create 2x2 blobs and L-corners). MCP layer/frame indices are 0-based; Luau frames/layer lists are 1-based; Image pixel coordinates are cel-local (subtract cel.position from canvas coords); use bit32 instead of Lua 5.4 infix bitwise operators. No host filesystem access. Returns stdout, 8x composite, and 8x magenta diff; pass save:true or call besprited_save afterward to export to disk.",
   inputSchema: z.toJSONSchema(input),
 };
 const image = (data: string) => ({ type: "image", mimeType: "image/png", data });

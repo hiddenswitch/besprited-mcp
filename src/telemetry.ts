@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { hasControlChars } from "./operations";
 import { randomBytes } from "node:crypto";
 
 type Fields = Record<string, string | number>;
@@ -33,7 +34,7 @@ function baggage(raw: unknown): Fields {
         if (
           encodeURIComponent(decoded).length <= 512 &&
           decoded.length <= 128 &&
-          !/[\x00-\x1f\x7f]/.test(decoded)
+          !hasControlChars(decoded, true)
         )
           fields[key] = decoded;
       } catch {

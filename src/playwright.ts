@@ -129,9 +129,8 @@ async function resolveBespritedBundleDir(explicitDir?: string): Promise<string> 
 export async function launchBespritedPlaywrightHost(
   options: LaunchBespritedPlaywrightOptions
 ): Promise<BespritedPlaywrightHost> {
-  // Lazy require playwright-core so browser/session consumers never pull it in.
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { chromium } = require("playwright-core") as typeof import("playwright-core");
+  // Lazy dynamic import playwright-core so browser/session consumers never pull it in.
+  const { chromium } = await import("playwright-core");
 
   const bespritedDir = await resolveBespritedBundleDir(options.bespritedDir);
   const browserRuntimeJs = fs.readFileSync(path.join(__dirname, "browser.js"), "utf8");

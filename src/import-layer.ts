@@ -1,6 +1,8 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
+import { PNG } from "pngjs";
+import { hasControlChars } from "./operations";
 import { deflateSync } from "node:zlib";
 import { z } from "zod";
 import type { LuaReply } from "./lua";
@@ -120,7 +122,7 @@ export async function prepareImport(request: ImportRequest) {
     : undefined;
   if (
     layerName !== undefined &&
-    (!layerName.trim() || Buffer.byteLength(layerName) > 255 || /[\x00-\x1f\x7f]/.test(layerName))
+    (!layerName.trim() || Buffer.byteLength(layerName) > 255 || hasControlChars(layerName, true))
   )
     throw Error("Invalid import layer name");
   const raw = rgbaBase64 !== undefined || filePath?.toLowerCase().endsWith(".rgba");
@@ -150,7 +152,7 @@ export async function prepareImport(request: ImportRequest) {
       (request.height !== undefined && request.height !== height)
     )
       throw Error("PNG dimensions do not match");
-    const result = require("pngjs").PNG.sync.read(bytes, { checkCRC: true });
+    const result = PNG.sync.read(bytes, { checkCRC: true });
     if (
       result.width !== width ||
       result.height !== height ||

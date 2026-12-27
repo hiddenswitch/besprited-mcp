@@ -979,7 +979,7 @@ export function createBespritedServer(
     await grantStore.deleteGrant(id);
     const bucket = activeSocketsByGrant.get(id);
     if (bucket) {
-      for (const closeFn of [...bucket]) {
+      for (const closeFn of Array.from(bucket)) {
         try {
           closeFn();
         } catch {
@@ -1357,9 +1357,9 @@ export function createBespritedServer(
     ];
     socket.write(responseLines.join("\r\n") + "\r\n\r\n");
 
-    let untrack: (() => void) | undefined;
-    const handle = attachWsBridge(socket, head, upstreamTarget, () => untrack?.());
-    untrack = trackSocket(grant.id, () => handle.close(1008, "Grant revoked"));
+    const cleanup = { fn: undefined as (() => void) | undefined };
+    const handle = attachWsBridge(socket, head, upstreamTarget, () => cleanup.fn?.());
+    cleanup.fn = trackSocket(grant.id, () => handle.close(1008, "Grant revoked"));
     return true;
   };
 
@@ -1426,10 +1426,10 @@ export function createBespritedServer(
   };
 
   const close = async (): Promise<void> => {
-    for (const [grantId] of [...activeSocketsByGrant]) {
+    for (const grantId of Array.from(activeSocketsByGrant.keys())) {
       await revokeGrant(grantId);
     }
-    for (const srv of [...activeServers]) {
+    for (const srv of Array.from(activeServers)) {
       activeServers.delete(srv);
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }

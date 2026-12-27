@@ -1,4 +1,5 @@
 import type { ImportReply } from "./import-layer";
+import { PNG } from "pngjs";
 import { z } from "zod";
 import {
   buildDiffMask1x,
@@ -39,7 +40,7 @@ export const luaTool = {
   inputSchema: z.toJSONSchema(input),
 };
 const image = (data: string) => ({ type: "image", mimeType: "image/png", data });
-const text = (text: string) => ({ type: "text", text });
+const text = (value: string) => ({ type: "text", text: value });
 function zoomed(data: Uint8Array, w: number, h: number) {
   const p = scaleNearestNeighbor(data, w, h, DEFAULT_REVIEW_ZOOM);
   return image(encodeRgbaToPngBase64(p.rgba, p.width, p.height));
@@ -49,7 +50,7 @@ function zoomed(data: Uint8Array, w: number, h: number) {
 export function smallReview(png: string) {
   const bytes = Buffer.from(png, "base64");
   if (bytes.length < 33 || bytes.readUInt32BE(16) > 128 || bytes.readUInt32BE(20) > 128) return [];
-  const { width, height, data } = require("pngjs").PNG.sync.read(bytes);
+  const { width, height, data } = PNG.sync.read(bytes);
   return [
     text("8× nearest-neighbor composite. Edit in native pixels."),
     zoomed(data, width, height),

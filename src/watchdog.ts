@@ -205,7 +205,7 @@ async function sampleLinuxProcRendererThreads(windowMs = 150): Promise<Besprited
             ticks: utime + stime,
           });
         }
-      } catch {}
+      } catch { /* best-effort diagnostic probe */ }
     }
     return map;
   };
@@ -257,7 +257,7 @@ export function createBespritedWatchdog(options: BespritedWatchdogOptions) {
       if (!session) return;
       await withTimeout(session.send("Debugger.enable"), 1000, null);
       preArmedCdp = session;
-    } catch {}
+    } catch { /* best-effort diagnostic probe */ }
   }
 
   async function disarm(): Promise<void> {
@@ -459,7 +459,7 @@ export function createBespritedWatchdog(options: BespritedWatchdogOptions) {
                   for (const fn of set) fn(msg.method, msg.params || {});
                 }
               }
-            } catch {}
+            } catch { /* best-effort diagnostic probe */ }
           });
 
           await withTimeout(
@@ -622,7 +622,7 @@ export function createBespritedWatchdog(options: BespritedWatchdogOptions) {
             traceEvents
           );
         }
-      } catch {}
+      } catch { /* best-effort diagnostic probe */ }
 
       const procThreads = await sampleLinuxProcRendererThreads(120);
       return finalizeReport(
@@ -736,7 +736,7 @@ export function createBespritedWatchdog(options: BespritedWatchdogOptions) {
           )
         );
         report.artifactPath = reportPath;
-      } catch {}
+      } catch { /* best-effort diagnostic probe */ }
     }
 
     options.onStall?.(report);

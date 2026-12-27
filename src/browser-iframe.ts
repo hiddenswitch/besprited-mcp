@@ -10,15 +10,11 @@ import {
   networkOperations,
   openDocumentTransport,
   verifiedBytes,
-  type ConflictRange,
   type DocumentCommit,
   type DocumentDraft,
   type DocumentEndpoint,
   type DocumentIntent,
-  type DocumentJoin,
   type DocumentOperation,
-  type DocumentPixel,
-  type DocumentReply,
   type VerifiedPayload,
 } from "./document-transport";
 

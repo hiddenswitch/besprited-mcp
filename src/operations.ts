@@ -1,5 +1,13 @@
 import { z } from "zod";
 
+export function hasControlChars(value: string, includeDel = false): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || (includeDel && code === 0x7f)) return true;
+  }
+  return false;
+}
+
 export const BESPRITED_RELEASE_VERSION = "v1.26.12-spellsource.7";
 export const BESPRITED_RELEASE_SHA256 =
   "a5cb8030a1237f3e26fee68feccc4b8d9b5583b442d203d0f995d0745c3b1deb";
@@ -81,7 +89,7 @@ export const editorActions = z.discriminatedUnion("action", [
       .string()
       .min(1)
       .max(255)
-      .regex(/^[^\x00-\x1f]+$/)
+      .refine((v) => !hasControlChars(v), "Control characters are not allowed")
       .optional(),
     parent: z.number().int().min(-1).max(65535).optional(),
     after: z.number().int().min(-1).max(65535).optional(),

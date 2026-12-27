@@ -197,28 +197,42 @@ const PIXEL_ITEMS_SCHEMA = {
   ],
 };
 
+const RGBA_TUPLE_SCHEMA = {
+  type: "array",
+  items: { type: "integer", minimum: 0, maximum: 255 },
+  minItems: 4,
+  maxItems: 4,
+};
+
+const PAINT_BATCH_ITEM_SCHEMA = {
+  type: "object",
+  required: ["pixels"],
+  properties: {
+    layer: { type: "integer", minimum: 0, maximum: 65535 },
+    layerPath: { type: "string" },
+    paletteIndex: PALETTE_INDEX,
+    rgba: RGBA_TUPLE_SCHEMA,
+    pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
+  },
+};
+
+const REVIEW_RECT_PROPERTIES = {
+  padding: { type: "integer", minimum: 0, maximum: 128, default: 12 },
+  zoom: { type: "integer", minimum: 1, maximum: 32, default: DEFAULT_REVIEW_ZOOM },
+  x: { type: "integer", minimum: 0 },
+  y: { type: "integer", minimum: 0 },
+  width: { type: "integer", minimum: 1 },
+  height: { type: "integer", minimum: 1 },
+  frame: { type: "integer", minimum: 0 },
+};
+
 const PAINT_BATCHES = {
   type: "array",
   minItems: 1,
   maxItems: 64,
   description:
     "Atomic layer edits with optional rgba or paletteIndex defaults.",
-  items: {
-    type: "object",
-    required: ["pixels"],
-    properties: {
-      layer: { type: "integer", minimum: 0, maximum: 65535 },
-      layerPath: { type: "string" },
-      paletteIndex: PALETTE_INDEX,
-      rgba: {
-        type: "array",
-        items: { type: "integer", minimum: 0, maximum: 255 },
-        minItems: 4,
-        maxItems: 4,
-      },
-      pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
-    },
-  },
+  items: PAINT_BATCH_ITEM_SCHEMA,
 };
 
 const readRevisions = {
@@ -597,13 +611,7 @@ const TOOL_DESCRIPTORS = [
       type: "object",
       properties: {
         name: { type: "string", default: "default", description: "Snapshot name to compare against (default 'default')." },
-        padding: { type: "integer", minimum: 0, maximum: 128, default: 12 },
-        zoom: { type: "integer", minimum: 1, maximum: 32, default: DEFAULT_REVIEW_ZOOM },
-        x: { type: "integer", minimum: 0 },
-        y: { type: "integer", minimum: 0 },
-        width: { type: "integer", minimum: 1 },
-        height: { type: "integer", minimum: 1 },
-        frame: { type: "integer", minimum: 0 },
+        ...REVIEW_RECT_PROPERTIES,
       },
       additionalProperties: false,
     },
@@ -622,26 +630,11 @@ const TOOL_DESCRIPTORS = [
         pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
         expectedRevision: { type: "integer", minimum: 0 },
         paletteIndex: PALETTE_INDEX,
-        rgba: { type: "array", items: { type: "integer", minimum: 0, maximum: 255 }, minItems: 4, maxItems: 4 },
+        rgba: RGBA_TUPLE_SCHEMA,
         edits: {
           type: "array",
           description: "A patch with a layer or layerPath and pixels per edit. Set rgba or paletteIndex as an optional default.",
-          items: {
-            type: "object",
-            required: ["pixels"],
-            properties: {
-              layer: { type: "integer", minimum: 0, maximum: 65535 },
-              layerPath: { type: "string" },
-              paletteIndex: PALETTE_INDEX,
-              rgba: {
-                type: "array",
-                items: { type: "integer", minimum: 0, maximum: 255 },
-                minItems: 4,
-                maxItems: 4,
-              },
-              pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
-            },
-          },
+          items: PAINT_BATCH_ITEM_SCHEMA,
         },
         variants: {
           type: "array",
@@ -655,33 +648,12 @@ const TOOL_DESCRIPTORS = [
               edits: {
                 type: "array",
                 minItems: 1,
-                items: {
-                  type: "object",
-                  required: ["pixels"],
-                  properties: {
-                    layer: { type: "integer", minimum: 0, maximum: 65535 },
-                    layerPath: { type: "string" },
-                    paletteIndex: PALETTE_INDEX,
-                    rgba: {
-                      type: "array",
-                      items: { type: "integer", minimum: 0, maximum: 255 },
-                      minItems: 4,
-                      maxItems: 4,
-                    },
-                    pixels: { type: "array", minItems: 1, maxItems: 16384, items: PIXEL_ITEMS_SCHEMA },
-                  },
-                },
+                items: PAINT_BATCH_ITEM_SCHEMA,
               },
             },
           },
         },
-        padding: { type: "integer", minimum: 0, maximum: 128, default: 12 },
-        zoom: { type: "integer", minimum: 1, maximum: 32, default: DEFAULT_REVIEW_ZOOM },
-        x: { type: "integer", minimum: 0 },
-        y: { type: "integer", minimum: 0 },
-        width: { type: "integer", minimum: 1 },
-        height: { type: "integer", minimum: 1 },
-        frame: { type: "integer", minimum: 0 },
+        ...REVIEW_RECT_PROPERTIES,
       },
       additionalProperties: false,
     },
@@ -1696,9 +1668,12 @@ export class BespritedMcpServer {
       pinnedGuard
     );
 
-    const report = analyzeOutlinePixels(subRaw, compRes.raw, auditRect, {
-      ...(typeof args.mirrorAxisX === "number" ? { mirrorAxisX: args.mirrorAxisX } : {}),
-    });
+    const report = analyzeOutlinePixels(
+      subRaw,
+      compRes.raw,
+      auditRect,
+      typeof args.mirrorAxisX === "number" ? { mirrorAxisX: args.mirrorAxisX } : {}
+    );
 
     const content: Array<Record<string, unknown>> = [];
     let zoomMeta: Record<string, unknown> | undefined;

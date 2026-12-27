@@ -85,10 +85,13 @@ function summarizeV8Entry(entry) {
 async function main() {
   const webDir = resolveWebDir();
   process.env.BESPRITED_DIR = webDir;
-  const workerCandidate = path.join(pkgRoot, ".local-runtime/besprited-document-server");
-  if (!process.env.BESPRITED_WORKER && fs.existsSync(workerCandidate)) {
-    process.env.BESPRITED_WORKER = workerCandidate;
-  }
+    const workerCandidate =
+      fs.existsSync(path.resolve(pkgRoot, "../.r74/cpp-coverage/bin/besprited-document-server"))
+        ? path.resolve(pkgRoot, "../.r74/cpp-coverage/bin/besprited-document-server")
+        : path.join(pkgRoot, ".local-runtime/besprited-document-server");
+    if (!process.env.BESPRITED_WORKER && fs.existsSync(workerCandidate)) {
+      process.env.BESPRITED_WORKER = workerCandidate;
+    }
   const rootCandidate = path.resolve(pkgRoot, "../Besprited");
   if (!process.env.BESPRITED_ROOT && fs.existsSync(path.join(rootCandidate, "server/managed.py"))) {
     process.env.BESPRITED_ROOT = rootCandidate;
@@ -121,6 +124,22 @@ async function main() {
       });
       return;
     }
+    if (pathname === "/__poll" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        res.setHeader("Content-Type", "application/json");
+        if (body.kind === "open") {
+          res.end(JSON.stringify({ session: "browser-poll-1" }));
+        } else if (body.kind === "poll") {
+          res.end(JSON.stringify({ command: null }));
+        } else {
+          res.end(JSON.stringify({ ok: true }));
+        }
+      });
+      return;
+    }
     if (pathname === "/") {
       res.setHeader("Content-Type", "text/html");
       res.end(
@@ -128,7 +147,8 @@ async function main() {
          <script>var exports={};</script>
          <script src="/browser.js"></script>
          <script src="/checkpoint.js"></script>
-         <iframe src="/besprited.html?chrome=minimal"></iframe>`
+         <iframe id="ws" src="/besprited.html?chrome=minimal"></iframe>
+         <iframe id="single" style="display:none" src="/besprited.html?chrome=minimal"></iframe>`
       );
       return;
     }
@@ -175,15 +195,17 @@ async function main() {
     await page.coverage.startJSCoverage({ resetOnNavigation: false });
     await page.goto(origin);
 
-    // Drive browser.js shared workspace: connect, pan/zoom, open 2nd tab, chrome full/minimal, paint, save, remote MCP sync, revert
+    // Drive browser.js shared workspace: connect, pan/zoom, open 2nd tab, chrome full/minimal, paint, save, remote MCP sync, revert, AND Replay mode!
     await page.evaluate(async (ep) => {
       window.saves = [];
       window.changes = [];
-      window.frame = document.querySelector("iframe");
+      window.replayStates = [];
+      window.frame = document.querySelector("#ws");
       window.ws = await exports.connectSharedWorkspaceIframe(window.frame, ep, {
         name: "Primary.aseprite",
         onDocumentSaved: (e) => window.saves.push(e),
         onActiveDocumentChange: (t) => window.changes.push(t.name),
+        onReplayStateChange: (s) => window.replayStates.push(s.state),
       });
     }, epA);
 
@@ -211,6 +233,43 @@ async function main() {
     await page.waitForFunction(() => window.ws.listDocumentTabs()[1].revision >= 2);
     await page.evaluate(() => window.ws.revertActiveDocumentToSaved());
     await page.evaluate(() => window.ws.setChrome("minimal"));
+
+    // Exercise verified Replay engine (startReplay, pause, seek, step, setSpeed, play, stop) on Primary tab!
+    await page.evaluate(async (docId) => {
+      const handle = await window.ws.startReplay({ document: docId, fromRevision: 0, autoplay: false, speed: 2 });
+      await handle.step(1);
+      await handle.seek(0);
+      await handle.setSpeed(4);
+      await handle.play();
+      await new Promise((r) => setTimeout(r, 150));
+      await handle.pause();
+      await handle.stop();
+      window.ws.close();
+    }, epA.document);
+
+    // Exercise connectSharedIframe (single-tab shared iframe + IndexedDB draft store)
+    await page.evaluate(async (ep) => {
+      const iframe = document.querySelector("#single");
+      iframe.style.display = "block";
+      const shared = await exports.connectSharedIframe(iframe, ep, { name: "Single.aseprite" });
+      await shared.executeOperation({ action: "capture" });
+      await shared.executeOperation({ action: "save" });
+      shared.close();
+    }, epA);
+
+    // Exercise connectPollingEditorSession fetch transport in real Chromium!
+    await page.evaluate(async () => {
+      const poller = exports.connectPollingEditorSession({
+        endpoint: "/__poll",
+        ref: { project: "p1", asset: "a1" },
+        target: { executeOperation: async () => ({ png: "" }), setRevision() {} },
+        activePollMs: 10,
+        idlePollMs: 20,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      poller.saved(1);
+      poller.close();
+    });
 
     // Also exercise checkpoint.js (both direct small upload and Worker large upload)
     const cpResults = await page.evaluate(async () => {

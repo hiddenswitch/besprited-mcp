@@ -29,6 +29,10 @@
       "types": "./dist/browser.d.ts",
       "default": "./dist/browser.js"
     },
+    "./document-transport": {
+      "types": "./dist/document-transport.d.ts",
+      "default": "./dist/document-transport.js"
+    },
     "./session": {
       "types": "./dist/session.d.ts",
       "default": "./dist/session.js"
@@ -95,6 +99,8 @@
     "inspection.d.ts",
     "browser.js",
     "browser.d.ts",
+    "document-transport.js",
+    "document-transport.d.ts",
     "session.js",
     "session.d.ts",
     "install.js",
@@ -130,8 +136,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:unit": "npm run build && node --test test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs test/editing-scenarios.test.cjs",
     "test:chaos": "npm run build && node --test test/chaos.test.cjs test/editing-scenarios.test.cjs",
-    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs test/editing-scenarios.test.cjs test/multi-language-e2e.test.cjs",
-    "test:coverage:full": "npm run build && node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' --test-coverage-exclude='dist/checkpoint.js' test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs test/editing-scenarios.test.cjs test/multi-language-e2e.test.cjs test/watchdog.test.cjs test/workspace.test.cjs test/live-browser-mcp.test.cjs test/local-service.test.cjs",
+    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' --test-coverage-exclude='dist/browser.js' --test-coverage-exclude='dist/browser-iframe.js' --test-coverage-exclude='dist/checkpoint.js' test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs test/editing-scenarios.test.cjs test/multi-language-e2e.test.cjs",
+    "test:coverage:full": "npm run build && node --test --test-concurrency=2 --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' --test-coverage-exclude='dist/browser.js' --test-coverage-exclude='dist/browser-iframe.js' --test-coverage-exclude='dist/checkpoint.js' test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs test/editing-scenarios.test.cjs test/multi-language-e2e.test.cjs test/watchdog.test.cjs test/workspace.test.cjs test/live-browser-mcp.test.cjs test/local-service.test.cjs",
     "test:coverage:lcov": "npm run build && mkdir -p coverage && node --test --experimental-test-coverage --test-coverage-exclude='test/**' --test-coverage-exclude='*.js' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/unit.test.cjs test/telemetry.test.cjs test/server.test.cjs test/chaos.test.cjs test/editing-scenarios.test.cjs",
     "test:coverage:browser": "npm run build && node scripts/browser-coverage.mjs",
     "test:server": "npm run build && node --test test/server.test.cjs",

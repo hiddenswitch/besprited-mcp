@@ -7,6 +7,8 @@ coverage/
 /operations.d.ts
 /browser.js
 /browser.d.ts
+/document-transport.js
+/document-transport.d.ts
 /session.js
 /session.d.ts
 /install.js

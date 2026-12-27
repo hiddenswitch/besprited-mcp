@@ -606,7 +606,7 @@ test("Document worker transfers checkpoints and disconnects a stalled consumer",
     }
     close() { this.readyState = 3; this.onclose({ code: 1005 }); }
   }
-  const source = fs.readFileSync(require.resolve("../dist/browser"), "utf8");
+  const source = fs.readFileSync(require.resolve("../dist/document-transport"), "utf8");
   require("node:vm").runInNewContext(source + "\ndocumentSocketLoop()", {
     exports: {}, self, WebSocket: Socket, ArrayBuffer,
   });

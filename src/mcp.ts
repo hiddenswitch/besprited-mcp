@@ -1,5 +1,5 @@
 import { tracedTool } from "./telemetry";
-import { DocumentPixelConflict } from "./browser";
+import { DocumentPixelConflict } from "./document-transport";
 import { importTool, importInput, type ImportRequest, type ImportReply } from "./import-layer";
 import { imageReview, luaTool, luaResult, smallReview, type LuaReply, type LuaRequest } from "./lua";
 import { z } from "zod";

@@ -1,7 +1,7 @@
 import { prepareImport, type ImportReply } from "./import-layer";
 import type { LuaReply } from "./lua";
 import { requestTrace } from "./telemetry";
-import { copySharedRegion, openDocumentTransport, type DocumentEndpoint, networkOperations } from "./browser";
+import { copySharedRegion, openDocumentTransport, type DocumentEndpoint, networkOperations } from "./document-transport";
 import type { BespritedMcpBackend } from "./mcp";
 
 export async function createDocumentBackend(

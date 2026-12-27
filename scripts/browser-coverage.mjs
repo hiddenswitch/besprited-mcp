@@ -144,8 +144,17 @@ async function main() {
       res.setHeader("Content-Type", "text/html");
       res.end(
         `<style>*{margin:0;border:none}iframe{width:100%;height:100%}</style>
-         <script>var exports={};</script>
-         <script src="/browser.js"></script>
+         <script>
+           var __mods = { "./document-transport": {} };
+           var exports = __mods["./document-transport"];
+           function require(id) {
+             if (__mods[id]) return __mods[id];
+             throw new Error("Unexpected require: " + id);
+           }
+         </script>
+         <script src="/document-transport.js"></script>
+         <script>exports = Object.assign({}, __mods["./document-transport"]);</script>
+         <script src="/browser-iframe.js"></script>
          <script src="/checkpoint.js"></script>
          <iframe id="ws" src="/besprited.html?chrome=minimal"></iframe>
          <iframe id="single" style="display:none" src="/besprited.html?chrome=minimal"></iframe>`
@@ -153,6 +162,8 @@ async function main() {
       return;
     }
     const map = {
+      "/document-transport.js": { file: path.join(pkgRoot, "dist/document-transport.js"), ct: "application/javascript" },
+      "/browser-iframe.js": { file: path.join(pkgRoot, "dist/browser-iframe.js"), ct: "application/javascript" },
       "/browser.js": { file: path.join(pkgRoot, "dist/browser.js"), ct: "application/javascript" },
       "/checkpoint.js": { file: path.join(pkgRoot, "dist/checkpoint.js"), ct: "application/javascript" },
       "/besprited.html": { file: path.join(webDir, "besprited.html"), ct: "text/html" },
@@ -281,7 +292,12 @@ async function main() {
     assert.deepEqual(cpResults, [1, 2]);
 
     const entries = await page.coverage.stopJSCoverage();
-    const targetEntries = entries.filter((e) => e.url.endsWith("/browser.js") || e.url.endsWith("/checkpoint.js"));
+    const targetEntries = entries.filter(
+      (e) =>
+        e.url.endsWith("/document-transport.js") ||
+        e.url.endsWith("/browser-iframe.js") ||
+        e.url.endsWith("/checkpoint.js")
+    );
     const summaries = targetEntries.map(summarizeV8Entry);
 
     fs.mkdirSync(path.join(pkgRoot, "coverage"), { recursive: true });
@@ -291,10 +307,10 @@ async function main() {
     for (const s of summaries) {
       const name = path.basename(new URL(s.url).pathname);
       console.log(
-        `${name.padEnd(18)} lines: ${s.lines.pct.toFixed(1)}% (${s.lines.covered}/${s.lines.total})  bytes: ${s.bytes.pct.toFixed(1)}% (${s.bytes.covered}/${s.bytes.total})`
+        `${name.padEnd(22)} lines: ${s.lines.pct.toFixed(1)}% (${s.lines.covered}/${s.lines.total})  bytes: ${s.bytes.pct.toFixed(1)}% (${s.bytes.covered}/${s.bytes.total})`
       );
     }
-    assert.ok(summaries.length === 2, "Expected coverage for both browser.js and checkpoint.js");
+    assert.ok(summaries.length === 3, "Expected coverage for document-transport.js, browser-iframe.js, and checkpoint.js");
   } finally {
     await browser?.close();
     await Promise.all([a.close(), b.close()]);

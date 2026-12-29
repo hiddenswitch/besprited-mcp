@@ -31,7 +31,7 @@ interface ParsedCliArgs {
   deviceScaleFactor?: number;
 }
 
-function parseDimensionsFlag(raw: string | undefined, flagName: string): { width: number; height: number } {
+export function parseDimensionsFlag(raw: string | undefined, flagName: string): { width: number; height: number } {
   const match = /^(\d+)x(\d+)$/i.exec((raw ?? "").trim());
   if (!match) {
     throw new Error(`Expected ${flagName} as <WIDTH>x<HEIGHT> (e.g. 1600x900), got '${raw ?? ""}'`);
@@ -44,7 +44,7 @@ function parseDimensionsFlag(raw: string | undefined, flagName: string): { width
   return { width, height };
 }
 
-function parseCliArgs(argv: string[]): ParsedCliArgs {
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const args = [...argv];
   let mode: "mcp" | "watch" = "mcp";
   if (args[0] === "watch" || args[0] === "mcp") {
@@ -258,7 +258,9 @@ async function main() {
   }
 }
 
-void main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exitCode = 1;
-});
+if (typeof require !== "undefined" && require.main === module) {
+  void main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  });
+}

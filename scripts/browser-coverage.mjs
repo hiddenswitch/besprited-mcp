@@ -157,7 +157,8 @@ async function main() {
          <script src="/browser-iframe.js"></script>
          <script src="/checkpoint.js"></script>
          <iframe id="ws" src="/besprited.html?chrome=minimal"></iframe>
-         <iframe id="single" style="display:none" src="/besprited.html?chrome=minimal"></iframe>`
+         <iframe id="single" style="display:none" src="/besprited.html?chrome=minimal"></iframe>
+         <iframe id="inproc" style="display:none" src="/besprited.html?chrome=minimal"></iframe>`
       );
       return;
     }
@@ -245,7 +246,8 @@ async function main() {
     await page.evaluate(() => window.ws.revertActiveDocumentToSaved());
     await page.evaluate(() => window.ws.setChrome("minimal"));
 
-    // Exercise verified Replay engine (startReplay, pause, seek, step, setSpeed, play, stop) on Primary tab!
+    // Exercise verified Replay engine (startReplay, pause, seek, step, setSpeed, play, stop)
+    // AND besprited:replay-request postMessage protocol on Primary tab!
     await page.evaluate(async (docId) => {
       const handle = await window.ws.startReplay({ document: docId, fromRevision: 0, autoplay: false, speed: 2 });
       await handle.step(1);
@@ -255,6 +257,23 @@ async function main() {
       await new Promise((r) => setTimeout(r, 150));
       await handle.pause();
       await handle.stop();
+
+      // Drive besprited:replay-request from inside the iframe window so e.source === iframe.contentWindow!
+      const iw = window.frame.contentWindow;
+      const sendMsg = (payload) =>
+        iw.Function("p", "o", "window.parent.postMessage(p, o)")(
+          { type: "besprited:replay-request", document: docId, ...payload },
+          location.origin
+        );
+      sendMsg({ action: "start", fromRevision: 0, autoplay: false, speed: 2 });
+      sendMsg({ action: "step", delta: 1 });
+      sendMsg({ action: "seek", revision: 0 });
+      sendMsg({ action: "setSpeed", speed: 3 });
+      sendMsg({ action: "play" });
+      sendMsg({ action: "pause" });
+      sendMsg({ action: "bogus" });
+      sendMsg({ action: "stop" });
+      await new Promise((r) => setTimeout(r, 250));
       window.ws.close();
     }, epA.document);
 
@@ -267,6 +286,37 @@ async function main() {
       await shared.executeOperation({ action: "save" });
       shared.close();
     }, epA);
+
+    // Exercise connectDocumentIframe in "in-process" mode (covers connectBespritedIframe + connectDocumentIframe)
+    const primaryBytes = Array.from(fs.readFileSync(path.join(tmpDir, "Primary.aseprite")));
+    await page.evaluate(async (bytes) => {
+      const iframe = document.querySelector("#inproc");
+      iframe.style.display = "block";
+      const initial = new Uint8Array(bytes).buffer;
+      const conn = await exports.connectDocumentIframe(iframe, {
+        transport: "in-process",
+        options: { initial, operationTimeoutMs: 10_000 },
+      });
+      await conn.executeOperation({ action: "capture" });
+      await conn.executeOperation({
+        action: "paint",
+        frame: 0,
+        layer: 0,
+        pixels: [{ x: 1, y: 1, rgba: [10, 20, 30, 255] }],
+      });
+      conn.editor.setRevision(1);
+      try {
+        await conn.executeOperation({ action: "capture", expectedRevision: 99 });
+      } catch {
+        // expected stale revision
+      }
+      try {
+        await conn.executeOperation({ action: "capture", minimumRevision: 99 });
+      } catch {
+        // expected minimum revision unavailable
+      }
+      conn.close();
+    }, primaryBytes);
 
     // Exercise connectPollingEditorSession fetch transport in real Chromium!
     await page.evaluate(async () => {

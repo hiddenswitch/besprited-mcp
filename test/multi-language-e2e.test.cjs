@@ -437,3 +437,623 @@ test("RedisEditorSessionStore + createEditorSessionBroker + connectPollingEditor
     delete globalThis.window;
   }
 });
+
+test("document-backend: cross-document copyRegion (live Python/C++) + saveError & duplicate recovery", async (t) => {
+  const { createHash } = require("node:crypto");
+  const { spawn } = require("node:child_process");
+  const net = require("node:net");
+
+  // Part A: Mock upstream behind createBespritedServer to exercise saveError, duplicate, and export-denied paths
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-docbe-"));
+  const webDir = path.join(tmpDir, "web");
+  fs.mkdirSync(webDir, { recursive: true });
+  for (const name of ["besprited.html", "besprited.js", "besprited.wasm", "besprited.data"]) {
+    fs.writeFileSync(path.join(webDir, name), "ok");
+  }
+  const png = new PNG({ width: 2, height: 2 });
+  png.data.fill(255);
+  const pngPath = path.join(tmpDir, "dot.png");
+  fs.writeFileSync(pngPath, PNG.sync.write(png));
+
+  let mode = "save-fails";
+  let currentRev = 0;
+  let currentChain = "0".repeat(64);
+  const shaHex = (s) => createHash("sha256").update(s).digest("hex");
+  const mockSrv = createBespritedServer({
+    webDir,
+    resolveUpstream: async () => {
+      let onText = () => {};
+      let onBinary = () => {};
+      let onClose = () => {};
+      const sendJoined = (docId) => {
+        const meta = JSON.stringify({
+          type: "joined",
+          document: docId,
+          generation: "gen-mock-1",
+          snapshotRevision: currentRev,
+          revision: currentRev,
+          saved: 0,
+          chain: currentChain,
+          head: currentChain,
+          changes: [],
+          rights: mode === "no-export" ? ["read", "edit", "script"] : ["read", "edit", "export", "script"],
+          meta: { width: 8, height: 8, colorMode: "rgba", frames: 1 },
+        });
+        const metaBuf = Buffer.from(meta, "utf8");
+        const frame = Buffer.alloc(4 + metaBuf.length);
+        frame.writeUInt32BE(metaBuf.length, 0);
+        metaBuf.copy(frame, 4);
+        onBinary(frame);
+      };
+      return {
+        sendText(raw) {
+          const msg = JSON.parse(raw);
+          if (!msg.action && msg.document) {
+            sendJoined(msg.document);
+            return;
+          }
+          if (msg.action === "import-layer") {
+            if (mode === "duplicate") {
+              onText(JSON.stringify({ type: "reply", id: msg.id, duplicate: true, revision: currentRev }));
+              return;
+            }
+            currentRev++;
+            const body = `S1 ${currentRev} noop`;
+            currentChain = shaHex(currentChain + "\n" + body);
+            onText(JSON.stringify({ type: "commit", revision: currentRev, body, chain: currentChain }));
+            onText(
+              JSON.stringify({
+                type: "reply",
+                id: msg.id,
+                revision: currentRev,
+                baseRevision: currentRev - 1,
+                frame: 0,
+                width: 8,
+                height: 8,
+                layer: 1,
+                layerName: msg.layerName,
+              })
+            );
+            return;
+          }
+          if (msg.action === "lua") {
+            if (mode === "duplicate") {
+              onText(JSON.stringify({ type: "reply", id: msg.id, duplicate: true, revision: currentRev }));
+              return;
+            }
+            currentRev++;
+            const body = `S1 ${currentRev} noop`;
+            currentChain = shaHex(currentChain + "\n" + body);
+            onText(JSON.stringify({ type: "commit", revision: currentRev, body, chain: currentChain }));
+            onText(
+              JSON.stringify({
+                type: "reply",
+                id: msg.id,
+                revision: currentRev,
+                baseRevision: currentRev - 1,
+                stdout: "ok",
+                frame: 0,
+                width: 8,
+                height: 8,
+                saveRequested: true,
+              })
+            );
+            return;
+          }
+          if (msg.action === "save") {
+            onText(JSON.stringify({ type: "reply", id: msg.id, error: "simulated disk full" }));
+            return;
+          }
+          onText(JSON.stringify({ type: "reply", id: msg.id, ok: true }));
+        },
+        sendBinary() {},
+        close() {
+          onClose(1000, "");
+        },
+        onText(cb) {
+          onText = cb;
+        },
+        onBinary(cb) {
+          onBinary = cb;
+        },
+        onClose(cb) {
+          onClose = cb;
+        },
+      };
+    },
+  });
+
+  const httpSrv = http.createServer((req, res) => {
+    void mockSrv.handleHttpRequest(req, res).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  httpSrv.on("upgrade", (req, sock, head) => void mockSrv.handleUpgrade(req, sock, head));
+  await new Promise((r) => httpSrv.listen(0, "127.0.0.1", r));
+  const mockOrigin = `http://127.0.0.1:${httpSrv.address().port}`;
+
+  try {
+    // 1. importLayer & runLua partial-success saveError paths
+    const grant1 = await mockSrv.sealGrant({
+      document: "doc-mock",
+      name: "Mock.aseprite",
+      upstreamUrl: "ws://127.0.0.1:1/documents",
+      token: "t",
+    });
+    const sess1 = await (await fetch(`${mockOrigin}/api/besprited/session?session=${grant1.sessionId}`)).json();
+    const be1 = await createDocumentBackend({
+      url: `${mockOrigin.replace(/^http/, "ws")}${sess1.session.wsPath}`,
+      document: "doc-mock",
+      token: "t",
+    });
+    try {
+      const impRes = await be1.importLayer({
+        filePath: pngPath,
+        layerName: "Imp",
+        createLayer: true,
+        save: true,
+      });
+      assert.match(impRes.saveError, /Image committed at revision 1/);
+      const luaRes = await be1.runLua({ source: "return", save: true });
+      assert.match(luaRes.saveError, /Lua completed at revision 2/);
+
+      // Duplicate commit error paths
+      mode = "duplicate";
+      await assert.rejects(
+        () => be1.importLayer({ filePath: pngPath, layerName: "Imp", createLayer: true }),
+        /Image already committed/
+      );
+      await assert.rejects(() => be1.runLua({ source: "return" }), /Lua already committed/);
+    } finally {
+      await be1.close();
+    }
+
+    // 2. Export denied on importLayer/runLua with save: true
+    mode = "no-export";
+    const grant2 = await mockSrv.sealGrant({
+      document: "doc-noexp",
+      name: "NoExp.aseprite",
+      upstreamUrl: "ws://127.0.0.1:1/documents",
+      token: "t",
+    });
+    const sess2 = await (await fetch(`${mockOrigin}/api/besprited/session?session=${grant2.sessionId}`)).json();
+    const be2 = await createDocumentBackend({
+      url: `${mockOrigin.replace(/^http/, "ws")}${sess2.session.wsPath}`,
+      document: "doc-noexp",
+      token: "t",
+    });
+    try {
+      await assert.rejects(
+        () => be2.importLayer({ filePath: pngPath, layerName: "X", createLayer: true, save: true }),
+        /Export denied/
+      );
+      await assert.rejects(() => be2.runLua({ source: "return", save: true }), /Export denied/);
+    } finally {
+      await be2.close();
+    }
+  } finally {
+    httpSrv.closeAllConnections?.();
+    await new Promise((r) => httpSrv.close(r));
+  }
+
+  // Part B: Real multi-document documents.py server -> live cross-document copyRegion + sourceGeneration mismatch!
+  if (!fs.existsSync(WORKER)) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    t.skip("Native besprited-document-server binary not built");
+    return;
+  }
+
+  const freePort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+    srv.on("error", reject);
+  });
+
+  const srcArt = path.join(tmpDir, "src.aseprite");
+  const dstArt = path.join(tmpDir, "dst.aseprite");
+  const token = "multi-doc-shared-secret-token-32bytes-ok";
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const pyCode = `
+import asyncio, json, sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(path.join(BESPRITED_ROOT, "server"))})
+from managed import blank
+from documents import run
+
+Path(${JSON.stringify(srcArt)}).write_bytes(blank(8, 8))
+Path(${JSON.stringify(dstArt)}).write_bytes(blank(8, 8))
+cfg = {
+    "documents": {"src": ${JSON.stringify(srcArt)}, "dst": ${JSON.stringify(dstArt)}},
+    "origins": ["http://127.0.0.1:${freePort}"],
+    "idleSeconds": 30,
+    "principals": {${JSON.stringify(tokenHash)}: {"name": "tester", "access": {"src": ["read", "edit", "export"], "dst": ["read", "edit", "export"]}}},
+}
+cfg_path = Path(${JSON.stringify(path.join(tmpDir, "cfg.json"))})
+cfg_path.write_text(json.dumps(cfg))
+asyncio.run(run(cfg, ${JSON.stringify(WORKER)}, Path(${JSON.stringify(path.join(tmpDir, "py-state"))}), ${freePort}, cfg_path, ready=lambda: print("READY", flush=True)))
+`;
+  const pyProc = spawn("python3", ["-c", pyCode], {
+    env: { ...process.env, SDL_VIDEODRIVER: "dummy", SDL_AUDIODRIVER: "dummy" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let srcBe;
+  let dstBe;
+  try {
+    await new Promise((resolve, reject) => {
+      let out = "";
+      let err = "";
+      const timer = setTimeout(() => reject(new Error(`documents.py startup timeout: ${err}`)), 10_000);
+      pyProc.stdout.on("data", (d) => {
+        out += d.toString();
+        if (out.includes("READY")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      pyProc.stderr.on("data", (d) => {
+        err += d.toString();
+      });
+      pyProc.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`documents.py exited ${code}: ${err}`));
+      });
+    });
+
+    const wsUrl = `ws://127.0.0.1:${freePort}/documents`;
+    srcBe = await createDocumentBackend({ url: wsUrl, document: "src", token });
+    dstBe = await createDocumentBackend({ url: wsUrl, document: "dst", token });
+
+    // Paint a distinctive pixel on src
+    await srcBe.executeOperation({
+      action: "paint",
+      frame: 0,
+      layer: 0,
+      pixels: [{ x: 1, y: 1, rgba: [220, 45, 90, 255] }],
+    });
+
+    // sourceGeneration mismatch must throw
+    await assert.rejects(
+      () =>
+        dstBe.copyRegion({
+          sourceDocument: "src",
+          sourceGeneration: "wrong-generation",
+          sourceRevision: 1,
+          sourceFrame: 0,
+          x: 0,
+          y: 0,
+          width: 4,
+          height: 4,
+          expectedRevision: 0,
+          frame: 0,
+          layer: 0,
+          destX: 2,
+          destY: 2,
+        }),
+      /Source document replaced/
+    );
+
+    // Invalid copyRegion coordinates must throw
+    await assert.rejects(
+      () =>
+        dstBe.copyRegion({
+          sourceDocument: "src",
+          sourceRevision: 1,
+          sourceFrame: 0,
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 2,
+          expectedRevision: 0,
+          frame: 0,
+          layer: 0,
+          destX: 0,
+          destY: 0,
+        }),
+      /Invalid copy coordinates/
+    );
+
+    // Real cross-document copyRegion!
+    const copied = await dstBe.copyRegion({
+      sourceDocument: "src",
+      sourceRevision: 1,
+      sourceFrame: 0,
+      x: 1,
+      y: 1,
+      width: 2,
+      height: 2,
+      expectedRevision: 0,
+      frame: 0,
+      layer: 0,
+      destX: 3,
+      destY: 3,
+    });
+    assert.equal(copied.sourceDocument, "src");
+    assert.equal(copied.document, "dst");
+    assert.equal(copied.pixels, 4);
+    assert.equal(copied.revision, 1);
+    assert.ok(copied.sourceGeneration);
+  } finally {
+    await srcBe?.close?.();
+    await dstBe?.close?.();
+    pyProc.kill("SIGKILL");
+    if (pyProc.exitCode === null) await new Promise((r) => pyProc.once("exit", r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("install.ts: remote zip download, runtime tar.gz extraction, checksum & missing-file errors", async () => {
+  const { createHash } = require("node:crypto");
+  const { gzipSync } = require("node:zlib");
+  const { zipSync } = require("fflate");
+  const {
+    ensureBespritedBundle,
+    ensureBespritedRuntimeWebBundle,
+    isBespritedInstalled,
+  } = require("../dist/install.js");
+  const { BESPRITED_BUNDLE_FILES } = require("../dist/operations.js");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-install-test-"));
+  const sha = (buf) => createHash("sha256").update(buf).digest("hex");
+
+  // Helper to build a valid POSIX ustar tar archive buffer
+  function buildTar(files) {
+    const blocks = [];
+    for (const [name, content] of Object.entries(files)) {
+      const data = Buffer.isBuffer(content) ? content : Buffer.from(content);
+      const header = Buffer.alloc(512);
+      header.write(name, 0, Math.min(name.length, 100), "utf8");
+      header.write("0000644\0", 100, 8, "ascii");
+      header.write("0000000\0", 108, 8, "ascii");
+      header.write("0000000\0", 116, 8, "ascii");
+      header.write(data.length.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+      header.write("00000000000\0", 136, 12, "ascii");
+      header.write("        ", 148, 8, "ascii");
+      header[156] = "0".charCodeAt(0);
+      header.write("ustar\0", 257, 6, "ascii");
+      header.write("00", 263, 2, "ascii");
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += header[i];
+      header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+      blocks.push(header);
+      blocks.push(data);
+      const rem = data.length % 512;
+      if (rem) blocks.push(Buffer.alloc(512 - rem));
+    }
+    blocks.push(Buffer.alloc(1024));
+    return Buffer.concat(blocks);
+  }
+
+  try {
+    // 1. ensureBespritedBundle: fallback to 2nd repo, atomic install, cache reuse, idempotency
+    const bundleFiles = {};
+    for (const f of BESPRITED_BUNDLE_FILES) {
+      bundleFiles[f] = new TextEncoder().encode(`content-${f}`);
+    }
+    const validZip = zipSync(bundleFiles);
+    const validZipSha = sha(validZip);
+    let calls = 0;
+    const targetDir = path.join(tmpDir, "bundle-out");
+    const cacheDir = path.join(tmpDir, "bundle-cache");
+    const res1 = await ensureBespritedBundle({
+      directory: targetDir,
+      cacheDirectory: cacheDir,
+      version: "v-test",
+      checksum: validZipSha,
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) return new Response(null, { status: 404 });
+        return new Response(validZip, { status: 200 });
+      },
+    });
+    assert.equal(res1.installed, true);
+    assert.equal(calls, 2);
+    assert.equal(await isBespritedInstalled(targetDir, validZipSha), true);
+    const res2 = await ensureBespritedBundle({
+      directory: targetDir,
+      cacheDirectory: cacheDir,
+      version: "v-test",
+      checksum: validZipSha,
+    });
+    assert.equal(res2.installed, false);
+
+    // Copy from verified cache to fresh dir without calling fetch
+    const targetFromCache = path.join(tmpDir, "bundle-from-cache");
+    const res3 = await ensureBespritedBundle({
+      directory: targetFromCache,
+      cacheDirectory: cacheDir,
+      version: "v-test",
+      checksum: validZipSha,
+      fetchImpl: async () => {
+        throw new Error("should not fetch when cache is valid");
+      },
+    });
+    assert.equal(res3.installed, true);
+
+    // Error paths: HTTP 404, checksum mismatch, missing file inside zip
+    await assert.rejects(
+      () =>
+        ensureBespritedBundle({
+          directory: path.join(tmpDir, "fail-404"),
+          cacheDirectory: path.join(tmpDir, "empty-cache"),
+          version: "v-404",
+          checksum: "0".repeat(64),
+          fetchImpl: async () => new Response(null, { status: 404 }),
+        }),
+      /Fetching Besprited failed \(404\)/
+    );
+    await assert.rejects(
+      () =>
+        ensureBespritedBundle({
+          directory: path.join(tmpDir, "fail-ck"),
+          cacheDirectory: path.join(tmpDir, "empty-cache"),
+          version: "v-ck",
+          checksum: "0".repeat(64),
+          fetchImpl: async () => new Response(validZip, { status: 200 }),
+        }),
+      /checksum mismatch/
+    );
+    const partialZip = zipSync({ "besprited.html": new TextEncoder().encode("only-html") });
+    await assert.rejects(
+      () =>
+        ensureBespritedBundle({
+          directory: path.join(tmpDir, "fail-missing"),
+          cacheDirectory: path.join(tmpDir, "empty-cache"),
+          version: "v-miss",
+          checksum: sha(partialZip),
+          fetchImpl: async () => new Response(partialZip, { status: 200 }),
+        }),
+      /archive missing/
+    );
+
+    // 2. ensureBespritedRuntimeWebBundle: remote fetch tar.gz, tarballPath, revision mismatch, checksum mismatch, HTTP error
+    const rev = "deadbeef";
+    const rtTarGz = gzipSync(
+      buildTar({
+        "runtime/REVISION": `${rev}\n`,
+        "runtime/web/besprited.html": "<html></html>",
+        "runtime/web/besprited.js": "console.log(1);",
+        "runtime/web/besprited.wasm": Buffer.from([0, 97, 115, 109]),
+        "runtime/web/besprited.data": Buffer.from([1, 2, 3]),
+        "runtime/LICENSE.txt": "GPL-2.0",
+      })
+    );
+    const rtSha = sha(rtTarGz);
+    const rtOut = path.join(tmpDir, "rt-out");
+    const rtCache = path.join(tmpDir, "rt-cache");
+    const rt1 = await ensureBespritedRuntimeWebBundle({
+      directory: rtOut,
+      cacheDirectory: rtCache,
+      revision: rev,
+      checksum: rtSha,
+      fetchImpl: async () => new Response(rtTarGz, { status: 200 }),
+    });
+    assert.equal(rt1.installed, true);
+    assert.equal(rt1.revision, rev);
+    const rt2 = await ensureBespritedRuntimeWebBundle({
+      directory: rtOut,
+      cacheDirectory: rtCache,
+      revision: rev,
+      checksum: rtSha,
+    });
+    assert.equal(rt2.installed, false);
+
+    // Revision mismatch & HTTP 500 & checksum mismatch
+    await assert.rejects(
+      () =>
+        ensureBespritedRuntimeWebBundle({
+          directory: path.join(tmpDir, "rt-rev-fail"),
+          cacheDirectory: path.join(tmpDir, "empty-rt-cache"),
+          revision: "other-rev",
+          checksum: rtSha,
+          fetchImpl: async () => new Response(rtTarGz, { status: 200 }),
+        }),
+      /revision mismatch/
+    );
+    await assert.rejects(
+      () =>
+        ensureBespritedRuntimeWebBundle({
+          directory: path.join(tmpDir, "rt-500"),
+          cacheDirectory: path.join(tmpDir, "empty-rt-cache"),
+          revision: rev,
+          checksum: rtSha,
+          fetchImpl: async () => new Response(null, { status: 500 }),
+        }),
+      /failed \(500\)/
+    );
+    await assert.rejects(
+      () =>
+        ensureBespritedRuntimeWebBundle({
+          directory: path.join(tmpDir, "rt-ck"),
+          cacheDirectory: path.join(tmpDir, "empty-rt-cache"),
+          revision: rev,
+          checksum: "f".repeat(64),
+          fetchImpl: async () => new Response(rtTarGz, { status: 200 }),
+        }),
+      /checksum mismatch/
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("cli.ts: parseCliArgs and parseDimensionsFlag matrix", () => {
+  const { parseCliArgs, parseDimensionsFlag } = require("../dist/cli.js");
+
+  assert.deepEqual(parseDimensionsFlag("1600x900", "--viewport"), { width: 1600, height: 900 });
+  assert.throws(() => parseDimensionsFlag("bad", "--viewport"), /Expected --viewport/);
+  assert.throws(() => parseDimensionsFlag("100x500", "--viewport"), /out of range/);
+  assert.throws(() => parseDimensionsFlag("20000x500", "--viewport"), /out of range/);
+
+  const savedEnv = {
+    BESPRITED_VIEWPORT: process.env.BESPRITED_VIEWPORT,
+    BESPRITED_WINDOW_SIZE: process.env.BESPRITED_WINDOW_SIZE,
+    BESPRITED_MAXIMIZE: process.env.BESPRITED_MAXIMIZE,
+    BESPRITED_DPR: process.env.BESPRITED_DPR,
+  };
+  try {
+    process.env.BESPRITED_VIEWPORT = "native";
+    process.env.BESPRITED_WINDOW_SIZE = "1440x900";
+    process.env.BESPRITED_MAXIMIZE = "1";
+    process.env.BESPRITED_DPR = "2";
+    const fromEnv = parseCliArgs([]);
+    assert.equal(fromEnv.mode, "mcp");
+    assert.equal(fromEnv.viewport, null);
+    assert.deepEqual(fromEnv.windowSize, { width: 1440, height: 900 });
+    assert.equal(fromEnv.maximized, true);
+    assert.equal(fromEnv.deviceScaleFactor, 2);
+
+    process.env.BESPRITED_VIEWPORT = "1280x720";
+    const parsedWatch = parseCliArgs([
+      "watch",
+      "-f",
+      "sprite.aseprite",
+      "-o",
+      "out.aseprite",
+      "--copy-out",
+      "copy.aseprite",
+      "-s",
+      "/tmp/b.sock",
+      "--mirror",
+      "/tmp/m.png",
+      "--besprited-dir",
+      "/tmp/web",
+      "--chromium",
+      "/usr/bin/chrome",
+      "--headless",
+      "--headed",
+      "--native-viewport",
+      "--viewport",
+      "1024x768",
+      "--window-size",
+      "1920x1080",
+      "--maximize",
+      "--dpr",
+      "1.5",
+    ]);
+    assert.equal(parsedWatch.mode, "watch");
+    assert.equal(parsedWatch.filePath, "sprite.aseprite");
+    assert.equal(parsedWatch.outputPath, "out.aseprite");
+    assert.equal(parsedWatch.copyOutputPath, "copy.aseprite");
+    assert.equal(parsedWatch.socketPath, "/tmp/b.sock");
+    assert.equal(parsedWatch.mirrorPath, "/tmp/m.png");
+    assert.equal(parsedWatch.bespritedDir, "/tmp/web");
+    assert.equal(parsedWatch.executablePath, "/usr/bin/chrome");
+    assert.equal(parsedWatch.headless, false);
+    assert.deepEqual(parsedWatch.viewport, { width: 1024, height: 768 });
+    assert.deepEqual(parsedWatch.windowSize, { width: 1920, height: 1080 });
+    assert.equal(parsedWatch.maximized, true);
+    assert.equal(parsedWatch.deviceScaleFactor, 1.5);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

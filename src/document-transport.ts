@@ -88,15 +88,38 @@ export type DocumentIntent =
   | { action: "undo" | "redo" | "status" }
   | { action: "lua"; source: string; expectedRevision: number; layer?: number; frame?: number; params?: Record<string, string> }
   | ({ action: "save" } & ReadRevision)
+  | ({
+      action: "export";
+      format: "psd" | "svg" | "css" | "aseprite" | "tileset-png";
+      layer?: number;
+    } & ReadRevision)
+  | {
+      action: "presence";
+      layer?: number | null;
+      frame?: number | null;
+      cursor?: [number, number] | null;
+      tool?: string | null;
+    }
   | ({ action: "inspect"; query: Record<string, unknown> } & ReadRevision)
   | ({ action: "render"; frame: number } & ReadRevision);
 export interface DocumentEndpoint {
   url: string;
   document: string;
   token: string;
+  capabilities?: string[];
   onDraft?: (draft: DocumentDraft, discard: () => Promise<void>, persisted: boolean) => void;
   onConnection?: (state: "online" | "offline", terminal?: boolean) => void;
   onProgress?: (progress: { revision: number; saved: number; pending: number }) => void;
+  onPresence?: (peers: DocumentPresencePeer[]) => void;
+}
+export interface DocumentPresencePeer {
+  clientId: string;
+  actor: string;
+  layer?: number;
+  frame?: number;
+  cursor?: [number, number] | null;
+  tool?: string;
+  updatedAt: number;
 }
 export interface DocumentCommit extends VerifiedPayload {
   chain: string;
@@ -106,6 +129,9 @@ export interface DocumentCommit extends VerifiedPayload {
 }
 export interface DocumentJoin {
   rights: string[];
+  capabilities?: string[];
+  requiredCapabilities?: string[];
+  peers?: DocumentPresencePeer[];
   snapshotRevision: number;
   snapshotHash: string;
   head: string;
@@ -124,6 +150,15 @@ export interface DocumentReply {
   saved?: number;
   png?: string;
   duplicate?: boolean;
+  format?: string;
+  mimeType?: string;
+  extension?: string;
+  byteLength?: number;
+  bytesBase64?: string;
+  tileWidth?: number;
+  tileHeight?: number;
+  tileCount?: number;
+  peers?: DocumentPresencePeer[];
 }
 
 // Keep WebSocket delivery off the same browser thread that presents the
@@ -232,6 +267,7 @@ export function openDocumentTransport(
   let generation = "";
   let cursor = 0;
   let saved: number | undefined;
+  let latestPeers: DocumentPresencePeer[] = [];
   function reportProgress(value: number) {
     if (!Number.isSafeInteger(value) || value < 0 || value > cursor || value < (saved ?? 0))
       throw new Error("Invalid exported revision");
@@ -328,6 +364,8 @@ export function openDocumentTransport(
           verified: true,
           headless,
           watchExports: !!endpoint.onProgress,
+          watchPresence: !!endpoint.onPresence,
+          ...(endpoint.capabilities ? { capabilities: endpoint.capabilities } : {}),
           resume: generation ? { generation, revision: cursor, chain } : undefined,
         }),
       );
@@ -399,9 +437,16 @@ export function openDocumentTransport(
             attempts = 0;
             if (endpoint.onProgress && data.watchExports === true) reportProgress(data.saved);
             else saved = undefined;
+            if (Array.isArray(data.peers)) {
+              latestPeers = data.peers;
+              endpoint.onPresence?.(latestPeers);
+            }
             if (!resuming) resolveJoin(data);
             if (ws.readyState === WebSocket.OPEN) pending.forEach((p) => ws.send(p.wire));
             endpoint.onConnection?.("online");
+          } else if (data.type === "presence" && connected && Array.isArray(data.peers)) {
+            latestPeers = data.peers;
+            endpoint.onPresence?.(latestPeers);
           } else if (data.type === "commit" && connected) {
             await change(data);
             if (!closed && saved !== undefined) reportProgress(saved);
@@ -452,6 +497,37 @@ export function openDocumentTransport(
   return {
     ready,
     verifiedHead: () => ({ revision: cursor, head: chain }),
+    peers: () => latestPeers,
+    sendPresence(state: {
+      layer?: number | null;
+      frame?: number | null;
+      cursor?: [number, number] | null;
+      tool?: string | null;
+    }): Promise<DocumentReply> {
+      return new Promise((resolve, reject) => {
+        if (closed || !generation || !connected || socket.readyState !== WebSocket.OPEN)
+          return reject(new Error("Document offline"));
+        const id = makeUuid();
+        const wire = JSON.stringify({ action: "presence", ...state, id, generation });
+        const timeout = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error("Presence update timed out"));
+        }, 5000);
+        pending.set(id, {
+          wire,
+          resolve: (r) => {
+            clearTimeout(timeout);
+            if (Array.isArray(r.peers)) latestPeers = r.peers;
+            resolve(r);
+          },
+          reject: (e) => {
+            clearTimeout(timeout);
+            reject(e);
+          },
+        });
+        socket.send(wire);
+      });
+    },
     request(
       intent: DocumentIntent, base: number, id = makeUuid(), dependencies?: [number, string][],
     ): Promise<DocumentReply> {

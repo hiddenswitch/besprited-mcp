@@ -252,10 +252,11 @@ test("Multi-language E2E: TS MCP + SignedGrantStore + Python Server + C++ Worker
         /different source document/i
       );
 
-      // Verify MCP server wiring over createDocumentBackend (tools/list + status + capture)
+      // Verify MCP server wiring over createDocumentBackend (tools/list + status + besprited_export!)
       const mcp = new BespritedMcpServer({ backend: docBackendSrc });
       const listResp = await mcp.handlePayload({ jsonrpc: "2.0", id: 1, method: "tools/list" });
       assert.ok(Array.isArray(listResp.result.tools) && listResp.result.tools.length >= 10);
+      assert.ok(listResp.result.tools.some((t) => t.name === "besprited_export"));
       const statusResp = await mcp.handlePayload({
         jsonrpc: "2.0",
         id: 2,
@@ -263,6 +264,73 @@ test("Multi-language E2E: TS MCP + SignedGrantStore + Python Server + C++ Worker
         params: { name: "besprited_status", arguments: {} },
       });
       assert.ok(!statusResp.error, JSON.stringify(statusResp));
+
+      // Exercise besprited_export across PSD, SVG, CSS, and atomic outputPath write!
+      const psdPath = path.join(tmpDir, "exported.psd");
+      const psdResp = await mcp.handlePayload({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "besprited_export", arguments: { format: "psd", outputPath: psdPath } },
+      });
+      assert.equal(psdResp.result.isError, false, JSON.stringify(psdResp));
+      assert.equal(fs.readFileSync(psdPath).subarray(0, 4).toString("ascii"), "8BPS");
+
+      const svgResp = await mcp.handlePayload({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "besprited_export", arguments: { format: "svg" } },
+      });
+      assert.equal(svgResp.result.isError, false);
+      const svgText = Buffer.from(svgResp.result.structuredContent.bytesBase64, "base64").toString("utf8");
+      assert.match(svgText, /<svg/);
+
+      const cssResp = await mcp.handlePayload({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "besprited_export", arguments: { format: "css" } },
+      });
+      assert.equal(cssResp.result.isError, false);
+      const cssText = Buffer.from(cssResp.result.structuredContent.bytesBase64, "base64").toString("utf8");
+      assert.match(cssText, /box-shadow/);
+
+      // Exercise ephemeral presence over openDocumentTransport across two peers!
+      const { openDocumentTransport } = require("../dist/document-transport.js");
+      let observedByPeer2 = [];
+      const peer1 = openDocumentTransport(
+        { url: wsUrlSrc, document: gSrc.document, token: gSrc.token, capabilities: ["slices-v1", "tilemaps-v1", "export-v1", "presence-v1"] },
+        () => {},
+        () => {},
+        true
+      );
+      const peer2 = openDocumentTransport(
+        {
+          url: wsUrlSrc,
+          document: gSrc.document,
+          token: gSrc.token,
+          onPresence(peers) {
+            observedByPeer2 = peers;
+          },
+        },
+        () => {},
+        () => {},
+        true
+      );
+      try {
+        const j1 = await peer1.ready;
+        await peer2.ready;
+        assert.ok(Array.isArray(j1.capabilities) && j1.capabilities.includes("presence-v1"));
+        await peer1.sendPresence({ layer: 0, frame: 0, cursor: [5, 6], tool: "brush" });
+        for (let i = 0; i < 30 && !observedByPeer2.some((p) => p.tool === "brush"); i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(observedByPeer2.some((p) => p.tool === "brush" && p.cursor?.[0] === 5));
+      } finally {
+        peer1.close();
+        peer2.close();
+      }
 
       // Verify host HTTP health/asset/404 cleanly
       const notFound = await fetch(`http://127.0.0.1:${hostPort}/nonexistent`);

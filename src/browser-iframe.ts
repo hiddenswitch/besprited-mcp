@@ -6,6 +6,7 @@ import type {
 } from "./operations";
 import {
   arrayBufferToPngBase64,
+  DocumentPixelConflict,
   makeUuid,
   networkOperations,
   openDocumentTransport,
@@ -15,6 +16,7 @@ import {
   type DocumentEndpoint,
   type DocumentIntent,
   type DocumentOperation,
+  type DocumentPresencePeer,
   type VerifiedPayload,
 } from "./document-transport";
 
@@ -1227,6 +1229,14 @@ export interface WorkspaceOptions {
   name?: string;
   chrome?: WorkspaceChrome;
   onError?: (error: Error, document: string) => void;
+  onConflict?: (error: DocumentPixelConflict, document: string) => void;
+  onDraft?: (
+    draft: DocumentDraft,
+    discard: () => Promise<void>,
+    persisted: boolean,
+    document: string,
+  ) => void;
+  onPresence?: (peers: DocumentPresencePeer[], document: string) => void;
   onDocumentSaved?: (event: WorkspaceSave) => void;
   onSave?: (event: WorkspaceSave) => void;
   onActiveDocumentChange?: (tab: WorkspaceTab) => void;
@@ -1248,7 +1258,11 @@ export async function connectSharedWorkspaceIframe(
     document: string;
     name: string;
     url: string;
+    generation: string;
     transport: ReturnType<typeof openDocumentTransport>;
+    drafts?: Awaited<ReturnType<typeof draftStore>>;
+    draftSeq: number;
+    onDraft?: (draft: DocumentDraft, discard: () => Promise<void>, persisted: boolean) => void;
     rights: string[];
     online: boolean;
     mounted: boolean;
@@ -1340,11 +1354,20 @@ export async function connectSharedWorkspaceIframe(
       (name && name.length > 1024)
     )
       throw Error("Invalid workspace tab");
+    const tabOnDraft =
+      ep.onDraft ??
+      (options.onDraft
+        ? (draft: DocumentDraft, discard: () => Promise<void>, persisted: boolean) =>
+            options.onDraft!(draft, discard, persisted, ep.document)
+        : undefined);
     const tab: Tab = {
       slot: tabs.size,
       name: name?.trim() || ep.document,
       document: ep.document,
       url: ep.url,
+      generation: "",
+      draftSeq: 0,
+      onDraft: tabOnDraft,
       rendered: 0,
       revision: 0,
       saved: 0,
@@ -1366,6 +1389,14 @@ export async function connectSharedWorkspaceIframe(
             if (selected === tab) updateInput();
             ep.onConnection?.(state, terminal);
           },
+          onPresence(peers) {
+            ep.onPresence?.(peers);
+            options.onPresence?.(peers, tab.document);
+            iframe.contentWindow?.postMessage(
+              { type: "besprited:presence", document: tab.document, peers },
+              location.origin,
+            );
+          },
         },
         (change) => {
           tab.changes.push(change);
@@ -1383,14 +1414,45 @@ export async function connectSharedWorkspaceIframe(
     try {
       const initial = await tab.transport.ready;
       if (closed) throw Error("Workspace closed");
+      tab.generation = initial.generation;
       tab.changes = initial.changes.concat(tab.changes);
       tab.rights = initial.rights;
       tab.bytes = initial.bytes;
       tab.rendered = initial.snapshotRevision;
       tab.revision = Math.max(initial.revision, tab.revision);
+      if (tab.onDraft) {
+        try {
+          tab.drafts = await draftStore(ep);
+          const records = await tab.drafts.list();
+          if (records.unreadable)
+            report(Error(`Unreadable drafts retained in browser storage: ${records.unreadable}`), tab);
+          for (const draft of records.drafts) {
+            if (draft.generation === initial.generation) {
+              const receipt = await tab.transport.request(
+                { action: "receipt", op: draft.id },
+                tab.revision,
+              );
+              if (receipt.duplicate) {
+                await tab.drafts.remove(draft.id);
+                continue;
+              }
+            }
+            tab.onDraft(
+              draft,
+              async () => {
+                await tab.drafts?.remove(draft.id);
+              },
+              true,
+            );
+          }
+        } catch {
+          report(Error("Draft storage unavailable. Save or download rejected strokes before closing."), tab);
+        }
+      }
       tabs.set(tab.document, tab);
       return tab;
     } catch (error) {
+      tab.drafts?.close();
       tab.transport.close();
       throw error;
     }
@@ -1496,25 +1558,62 @@ export async function connectSharedWorkspaceIframe(
       return;
     }
     if (stroke) tab.strokes.set(id, undefined);
+    const draft: DocumentDraft | undefined =
+      stroke && tab.onDraft
+        ? {
+            id,
+            base,
+            intent,
+            generation: tab.generation,
+            queuedAt: performance.timeOrigin + performance.now(),
+            sequence: ++tab.draftSeq,
+          }
+        : undefined;
     void serial(async () => {
       if (tab.failed) throw tab.failed;
       if (playback || tab !== selected || chrome !== "full") throw Error("Active tab changed");
       if (intent.action === "unsupported") throw Error("Unsupported shared action");
       if (intent.action === "save") return void (await save(tab, "editor"));
       if (!tab.rights.includes("edit")) throw Error("This document is read only");
+      let persisted = false;
+      if (draft && tab.drafts) {
+        try {
+          await tab.drafts.put(draft);
+          persisted = true;
+        } catch {
+          // Proceed even if browser storage quota is exhausted.
+        }
+      }
       const dependencies: [number, string][] = [];
       for (const op of previous) {
         const rev = tab.strokes.get(op);
         if (rev !== undefined && rev > base) dependencies.push([rev, op]);
       }
-      const reply = await tab.transport.request(
-        intent,
-        base,
-        id,
-        dependencies.length ? dependencies : undefined,
-      );
-      if (stroke) tab.strokes.set(id, reply.revision);
-      await drain(tab);
+      try {
+        const reply = await tab.transport.request(
+          intent,
+          base,
+          id,
+          dependencies.length ? dependencies : undefined,
+        );
+        if (stroke) tab.strokes.set(id, reply.revision);
+        if (draft && persisted) await tab.drafts?.remove(draft.id).catch(() => undefined);
+        await drain(tab);
+      } catch (e) {
+        if (e instanceof DocumentPixelConflict) {
+          options.onConflict?.(e, tab.document);
+        }
+        if (draft && tab.onDraft) {
+          tab.onDraft(
+            draft,
+            async () => {
+              await tab.drafts?.remove(draft.id);
+            },
+            persisted,
+          );
+        }
+        throw e;
+      }
     })
       .catch((e) => {
         if (stroke) {
@@ -1837,7 +1936,10 @@ export async function connectSharedWorkspaceIframe(
     closed = true;
     iframe.inert = true;
     window.removeEventListener("message", listener);
-    for (const tab of tabs.values()) tab.transport.close();
+    for (const tab of tabs.values()) {
+      tab.drafts?.close();
+      tab.transport.close();
+    }
     editor?.close();
   }
   iframe.inert = true;
@@ -1853,6 +1955,23 @@ export async function connectSharedWorkspaceIframe(
     openDocumentTab,
     activateDocumentTab,
     listDocumentTabs,
+    listPresence: (document?: string) => {
+      const tab = document === undefined ? selected : tabs.get(document);
+      return tab ? tab.transport.peers() : [];
+    },
+    sendPresence: (
+      state: {
+        layer?: number | null;
+        frame?: number | null;
+        cursor?: [number, number] | null;
+        tool?: string | null;
+      },
+      document?: string,
+    ) => {
+      const tab = document === undefined ? selected : tabs.get(document);
+      if (!tab) return Promise.reject(Error("Unknown workspace tab"));
+      return tab.transport.sendPresence(state);
+    },
     close,
     setChrome: (mode: WorkspaceChrome) => serial(() => changeChrome(mode)),
     saveActiveDocument: () => serial(() => save(selected, "host")),

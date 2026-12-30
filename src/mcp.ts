@@ -87,12 +87,35 @@ export interface BespritedWidgetGrant {
   readOnly: boolean;
 }
 
+export interface BespritedExportRequest {
+  format: "psd" | "svg" | "css" | "aseprite" | "tileset-png";
+  layer?: number;
+  outputPath?: string;
+  expectedRevision?: number;
+  minimumRevision?: number;
+}
+
+export interface BespritedExportResult {
+  document: string;
+  revision: number;
+  format: string;
+  mimeType: string;
+  extension: string;
+  byteLength: number;
+  bytesBase64: string;
+  outputPath?: string;
+  tileWidth?: number;
+  tileHeight?: number;
+  tileCount?: number;
+}
+
 export interface BespritedMcpBackend {
   createFile?(filePath: string, width: number, height: number): Promise<Record<string, unknown>>;
   frontend?(screen: string, action: "show" | "close" | "disconnect", readOnly: boolean): Promise<Record<string, unknown>>;
   openBrowser?(launch: boolean, readOnly: boolean): Promise<Record<string, unknown>>;
   importLayer?(request: ImportRequest): Promise<ImportReply>;
   runLua?(request: LuaRequest): Promise<LuaReply>;
+  exportDocument?(request: BespritedExportRequest): Promise<BespritedExportResult>;
   connectWidget?(options?: { readOnly?: boolean }): Promise<BespritedWidgetGrant>;
   reviews?: ReviewOperations;
   copyRegion?(options: RegionCopyRequest): Promise<{
@@ -238,6 +261,43 @@ const PAINT_BATCHES = {
 const readRevisions = {
   expectedRevision: { type: "integer", minimum: 0, description: "Require exactly this revision." },
   minimumRevision: { type: "integer", minimum: 0, description: "Reject revisions below this value." },
+};
+
+const exportSchema = z.strictObject({
+  format: z.enum(["psd", "svg", "css", "aseprite", "tileset-png"]),
+  layer: z.number().int().min(0).max(65535).optional(),
+  outputPath: z.string().min(1).optional(),
+  expectedRevision: z.number().int().nonnegative().safe().optional(),
+  minimumRevision: z.number().int().nonnegative().safe().optional(),
+});
+
+const exportTool = {
+  name: "besprited_export",
+  description:
+    "Export the current committed revision to PSD (multi-layer), SVG (run-merged crisp pixel vectors), CSS (box-shadow pixel art), raw .aseprite bytes, or a tilemap layer's tileset PNG sheet. Runs on the non-blocking read replica without interrupting live painters.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      format: {
+        type: "string",
+        enum: ["psd", "svg", "css", "aseprite", "tileset-png"],
+        description: "Target export format.",
+      },
+      layer: {
+        type: "integer",
+        minimum: 0,
+        maximum: 65535,
+        description: "Optional zero-based tilemap layer index for tileset-png export.",
+      },
+      outputPath: {
+        type: "string",
+        description: "Optional local file path to write the exported artifact atomically.",
+      },
+      ...readRevisions,
+    },
+    required: ["format"],
+    additionalProperties: false,
+  },
 };
 
 const createTool = {
@@ -961,6 +1021,7 @@ export class BespritedMcpServer {
               ...(this.backend.openBrowser ? [browserTool] : []),
               ...(this.backend.importLayer ? [importTool] : []),
               ...(this.backend.runLua ? [luaTool] : []),
+              ...(this.backend.exportDocument ? [exportTool] : []),
               ...(this.backend.connectWidget ? [widgetTool] : []),
             ],
           },
@@ -2069,6 +2130,43 @@ export class BespritedMcpServer {
           ],
           structuredContent: status,
         };
+      }
+
+      if (toolName === exportTool.name && this.backend.exportDocument) {
+        const parsed = exportSchema.parse(args);
+        const exported = await this.backend.exportDocument(parsed);
+        let writtenPath: string | undefined;
+        if (parsed.outputPath) {
+          const resolved = path.resolve(parsed.outputPath);
+          fs.mkdirSync(path.dirname(resolved), { recursive: true });
+          const temp = `${resolved}.part.${process.pid}`;
+          fs.writeFileSync(temp, Buffer.from(exported.bytesBase64, "base64"));
+          fs.renameSync(temp, resolved);
+          writtenPath = resolved;
+        }
+        const structured = {
+          document: exported.document,
+          revision: exported.revision,
+          format: exported.format,
+          mimeType: exported.mimeType,
+          extension: exported.extension,
+          byteLength: exported.byteLength,
+          ...(writtenPath ? { outputPath: writtenPath } : { bytesBase64: exported.bytesBase64 }),
+          ...(exported.tileWidth !== undefined ? { tileWidth: exported.tileWidth } : {}),
+          ...(exported.tileHeight !== undefined ? { tileHeight: exported.tileHeight } : {}),
+          ...(exported.tileCount !== undefined ? { tileCount: exported.tileCount } : {}),
+        };
+        const content: Array<Record<string, unknown>> = [];
+        if (exported.format === "tileset-png" && exported.bytesBase64) {
+          content.push({ type: "image", data: exported.bytesBase64, mimeType: "image/png" });
+        }
+        content.push({
+          type: "text",
+          text: writtenPath
+            ? `Exported ${exported.format} (${exported.byteLength} bytes) at revision ${exported.revision} to ${writtenPath}.`
+            : `Exported ${exported.format} (${exported.byteLength} bytes) at revision ${exported.revision}.`,
+        });
+        return { isError: false, content, structuredContent: structured };
       }
 
       if (toolName === copyTool.name && this.backend.copyRegion) {

@@ -23,6 +23,7 @@ const pkgRoot = path.resolve(__dirname, "..");
 function resolveWebDir() {
   const candidates = [
     process.env.BESPRITED_DIR,
+    path.resolve(pkgRoot, "../.r74/wasm-synced/build/web/bin"),
     path.resolve(pkgRoot, "../.r74/v072/build/web/bin"),
     path.join(pkgRoot, ".local-runtime/web"),
   ].filter(Boolean);
@@ -207,18 +208,26 @@ async function main() {
     await page.coverage.startJSCoverage({ resetOnNavigation: false });
     await page.goto(origin);
 
-    // Drive browser.js shared workspace: connect, pan/zoom, open 2nd tab, chrome full/minimal, paint, save, remote MCP sync, revert, AND Replay mode!
+    // Drive browser.js shared workspace: connect, pan/zoom, presence, encrypted drafts, open 2nd tab, chrome full/minimal, paint, save, remote MCP sync, revert, AND Replay mode!
     await page.evaluate(async (ep) => {
       window.saves = [];
       window.changes = [];
       window.replayStates = [];
+      window.draftEvents = [];
+      window.presenceEvents = [];
       window.frame = document.querySelector("#ws");
       window.ws = await exports.connectSharedWorkspaceIframe(window.frame, ep, {
         name: "Primary.aseprite",
         onDocumentSaved: (e) => window.saves.push(e),
         onActiveDocumentChange: (t) => window.changes.push(t.name),
         onReplayStateChange: (s) => window.replayStates.push(s.state),
+        onDraft: (d, _discard, persisted, doc) => window.draftEvents.push({ id: d.id, persisted, doc }),
+        onPresence: (peers, doc) => window.presenceEvents.push({ count: peers.length, doc }),
       });
+      await window.ws.sendPresence({ layer: 0, frame: 0, cursor: [10, 12], tool: "pencil" });
+      if (!window.ws.listPresence().some((p) => p.tool === "pencil")) {
+        throw new Error("Expected live presence update in workspace");
+      }
     }, epA);
 
     await page.mouse.move(550, 380);
@@ -238,6 +247,13 @@ async function main() {
       pixels: [{ x: 4, y: 4, rgba: [250, 40, 80, 255] }],
     });
     await page.waitForFunction(() => window.ws.listDocumentTabs()[0].revision >= 2);
+    // When running against synced WASM, also verify live K (slice) script op replays cleanly in Chromium!
+    if (webDir.includes("wasm-synced")) {
+      await a.runLua({
+        source: 'local sl = app.activeSprite:newSlice(Rectangle(2, 2, 16, 16)); sl.name = "WasmSlice"',
+      });
+      await page.waitForFunction(() => window.ws.listDocumentTabs()[0].revision >= 3);
+    }
     await page.mouse.click(550, 380);
     await page.waitForFunction(() => window.ws.listDocumentTabs()[1].revision >= 1);
     await page.evaluate(() => window.ws.saveActiveDocument());

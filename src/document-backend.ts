@@ -84,6 +84,27 @@ export async function createDocumentBackend(
         source.close();
       }
     },
+    exportDocument: initial.rights.includes("export") ? async (options) => {
+      const reply = await rpc.request({
+        action: "export",
+        format: options.format,
+        ...(options.layer !== undefined ? { layer: options.layer } : {}),
+        ...(options.expectedRevision !== undefined ? { expectedRevision: options.expectedRevision } : {}),
+        ...(options.minimumRevision !== undefined ? { minimumRevision: options.minimumRevision } : {}),
+      }, revision);
+      return {
+        document: endpoint.document,
+        revision: reply.revision,
+        format: reply.format ?? options.format,
+        mimeType: reply.mimeType ?? "application/octet-stream",
+        extension: reply.extension ?? "",
+        byteLength: reply.byteLength ?? 0,
+        bytesBase64: reply.bytesBase64 ?? "",
+        ...(reply.tileWidth !== undefined ? { tileWidth: reply.tileWidth } : {}),
+        ...(reply.tileHeight !== undefined ? { tileHeight: reply.tileHeight } : {}),
+        ...(reply.tileCount !== undefined ? { tileCount: reply.tileCount } : {}),
+      };
+    } : undefined,
     async getStatus() {
       return {
         document: endpoint.document,

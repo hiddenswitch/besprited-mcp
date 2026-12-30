@@ -240,7 +240,7 @@ test(
 
     fs.writeFileSync(seedPng, createSolidPng(32, 32, bg));
     execFileSync(ASEPRITE_BIN, ["-b", seedPng, "--save-as", baseAse]);
-    const originalWithSpecialChunk = appendExtraChunkToFirstFrame(fs.readFileSync(baseAse), 0x2006);
+    const originalWithSpecialChunk = appendExtraChunkToFirstFrame(fs.readFileSync(baseAse), 0x2099);
     fs.writeFileSync(specialAse, originalWithSpecialChunk);
 
     const cliPath = path.resolve(__dirname, "..", "dist", "cli.js");

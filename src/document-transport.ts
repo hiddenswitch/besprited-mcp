@@ -93,6 +93,22 @@ export type DocumentIntent =
       format: "psd" | "svg" | "css" | "aseprite" | "tileset-png";
       layer?: number;
     } & ReadRevision)
+  | ({
+      action: "export-sheet";
+      sheetType?: "horizontal" | "vertical" | "rows" | "columns" | "packed";
+      format?: "json-hash" | "json-array";
+      trim?: boolean;
+      scale?: number;
+      borderPadding?: number;
+      shapePadding?: number;
+      innerPadding?: number;
+      ignoreEmpty?: boolean;
+      listLayers?: boolean;
+      listTags?: boolean;
+      listSlices?: boolean;
+      splitLayers?: boolean;
+      splitTags?: boolean;
+    } & ReadRevision)
   | {
       action: "presence";
       layer?: number | null;
@@ -158,6 +174,10 @@ export interface DocumentReply {
   tileWidth?: number;
   tileHeight?: number;
   tileCount?: number;
+  pngBase64?: string;
+  dataJson?: string;
+  width?: number;
+  height?: number;
   peers?: DocumentPresencePeer[];
 }
 

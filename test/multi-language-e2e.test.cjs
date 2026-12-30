@@ -296,6 +296,38 @@ test("Multi-language E2E: TS MCP + SignedGrantStore + Python Server + C++ Worker
       const cssText = Buffer.from(cssResp.result.structuredContent.bytesBase64, "base64").toString("utf8");
       assert.match(cssText, /box-shadow/);
 
+      // Exercise besprited_export_sheet (packed PNG + Aseprite 1.3 JSON with Hero tag repeat=3 & Hitbox 9-patch/pivot slice!)
+      const sheetPngPath = path.join(tmpDir, "sheet.png");
+      const sheetJsonPath = path.join(tmpDir, "sheet.json");
+      const sheetResp = await mcp.handlePayload({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "besprited_export_sheet",
+          arguments: {
+            sheetType: "packed",
+            format: "json-array",
+            listLayers: true,
+            listTags: true,
+            listSlices: true,
+            sheetOutputPath: sheetPngPath,
+            dataOutputPath: sheetJsonPath,
+          },
+        },
+      });
+      assert.equal(sheetResp.result.isError, false, JSON.stringify(sheetResp));
+      assert.deepEqual(
+        [...fs.readFileSync(sheetPngPath).subarray(0, 8)],
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+      );
+      const sheetJson = JSON.parse(fs.readFileSync(sheetJsonPath, "utf8"));
+      assert.equal(sheetJson.meta.frameTags[0].name, "Hero");
+      assert.equal(sheetJson.meta.frameTags[0].repeat, "3");
+      assert.equal(sheetJson.meta.slices[0].name, "Hitbox");
+      assert.equal(sheetJson.meta.slices[0].keys[0].center.w, 4);
+      assert.equal(sheetJson.meta.slices[0].keys[0].pivot.x, 3);
+
       // Exercise ephemeral presence over openDocumentTransport across two peers!
       const { openDocumentTransport } = require("../dist/document-transport.js");
       let observedByPeer2 = [];

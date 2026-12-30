@@ -198,6 +198,11 @@ export function localBackend(web = process.env.BESPRITED_DIR): BespritedMcpBacke
       if (!peer.exportDocument) throw Error("Export requires export permission");
       return peer.exportDocument(options);
     },
+    async exportSheet(options) {
+      const { peer } = target();
+      if (!peer.exportSheet) throw Error("Sprite-sheet export requires export permission");
+      return peer.exportSheet(options);
+    },
     async connectWidget(options) {
       const readOnly = options?.readOnly === true;
       const { file, origin, document } = target();

@@ -105,6 +105,19 @@ export async function createDocumentBackend(
         ...(reply.tileCount !== undefined ? { tileCount: reply.tileCount } : {}),
       };
     } : undefined,
+    exportSheet: initial.rights.includes("export") ? async (options) => {
+      const { sheetOutputPath: _s, dataOutputPath: _d, ...rpcOpts } = options;
+      const reply = await rpc.request({ action: "export-sheet", ...rpcOpts }, revision);
+      return {
+        document: endpoint.document,
+        revision: reply.revision,
+        width: reply.width ?? 0,
+        height: reply.height ?? 0,
+        byteLength: reply.byteLength ?? 0,
+        pngBase64: reply.pngBase64 ?? "",
+        dataJson: reply.dataJson ?? "{}",
+      };
+    } : undefined,
     async getStatus() {
       return {
         document: endpoint.document,

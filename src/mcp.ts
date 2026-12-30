@@ -109,6 +109,38 @@ export interface BespritedExportResult {
   tileCount?: number;
 }
 
+export interface BespritedExportSheetRequest {
+  sheetType?: "horizontal" | "vertical" | "rows" | "columns" | "packed";
+  format?: "json-hash" | "json-array";
+  trim?: boolean;
+  scale?: number;
+  borderPadding?: number;
+  shapePadding?: number;
+  innerPadding?: number;
+  ignoreEmpty?: boolean;
+  listLayers?: boolean;
+  listTags?: boolean;
+  listSlices?: boolean;
+  splitLayers?: boolean;
+  splitTags?: boolean;
+  sheetOutputPath?: string;
+  dataOutputPath?: string;
+  expectedRevision?: number;
+  minimumRevision?: number;
+}
+
+export interface BespritedExportSheetResult {
+  document: string;
+  revision: number;
+  width: number;
+  height: number;
+  byteLength: number;
+  pngBase64: string;
+  dataJson: string;
+  sheetOutputPath?: string;
+  dataOutputPath?: string;
+}
+
 export interface BespritedMcpBackend {
   createFile?(filePath: string, width: number, height: number): Promise<Record<string, unknown>>;
   frontend?(screen: string, action: "show" | "close" | "disconnect", readOnly: boolean): Promise<Record<string, unknown>>;
@@ -116,6 +148,7 @@ export interface BespritedMcpBackend {
   importLayer?(request: ImportRequest): Promise<ImportReply>;
   runLua?(request: LuaRequest): Promise<LuaReply>;
   exportDocument?(request: BespritedExportRequest): Promise<BespritedExportResult>;
+  exportSheet?(request: BespritedExportSheetRequest): Promise<BespritedExportSheetResult>;
   connectWidget?(options?: { readOnly?: boolean }): Promise<BespritedWidgetGrant>;
   reviews?: ReviewOperations;
   copyRegion?(options: RegionCopyRequest): Promise<{
@@ -296,6 +329,54 @@ const exportTool = {
       ...readRevisions,
     },
     required: ["format"],
+    additionalProperties: false,
+  },
+};
+
+const exportSheetSchema = z.strictObject({
+  sheetType: z.enum(["horizontal", "vertical", "rows", "columns", "packed"]).optional(),
+  format: z.enum(["json-hash", "json-array"]).optional(),
+  trim: z.boolean().optional(),
+  scale: z.number().min(0.25).max(16).optional(),
+  borderPadding: z.number().int().min(0).max(256).optional(),
+  shapePadding: z.number().int().min(0).max(256).optional(),
+  innerPadding: z.number().int().min(0).max(256).optional(),
+  ignoreEmpty: z.boolean().optional(),
+  listLayers: z.boolean().optional(),
+  listTags: z.boolean().optional(),
+  listSlices: z.boolean().optional(),
+  splitLayers: z.boolean().optional(),
+  splitTags: z.boolean().optional(),
+  sheetOutputPath: z.string().min(1).optional(),
+  dataOutputPath: z.string().min(1).optional(),
+  expectedRevision: z.number().int().nonnegative().safe().optional(),
+  minimumRevision: z.number().int().nonnegative().safe().optional(),
+});
+
+const exportSheetTool = {
+  name: "besprited_export_sheet",
+  description:
+    "Export a packed or strip PNG sprite sheet with Aseprite 1.3-compatible JSON metadata (frames, meta.frameTags with repeat, meta.layers, and meta.slices with 9-patch/pivot). Runs on the non-blocking read replica.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      sheetType: { type: "string", enum: ["horizontal", "vertical", "rows", "columns", "packed"] },
+      format: { type: "string", enum: ["json-hash", "json-array"] },
+      trim: { type: "boolean" },
+      scale: { type: "number", minimum: 0.25, maximum: 16 },
+      borderPadding: { type: "integer", minimum: 0, maximum: 256 },
+      shapePadding: { type: "integer", minimum: 0, maximum: 256 },
+      innerPadding: { type: "integer", minimum: 0, maximum: 256 },
+      ignoreEmpty: { type: "boolean" },
+      listLayers: { type: "boolean" },
+      listTags: { type: "boolean" },
+      listSlices: { type: "boolean" },
+      splitLayers: { type: "boolean" },
+      splitTags: { type: "boolean" },
+      sheetOutputPath: { type: "string", description: "Optional atomic destination path for the sprite-sheet PNG." },
+      dataOutputPath: { type: "string", description: "Optional atomic destination path for the Aseprite JSON metadata." },
+      ...readRevisions,
+    },
     additionalProperties: false,
   },
 };
@@ -1022,6 +1103,7 @@ export class BespritedMcpServer {
               ...(this.backend.importLayer ? [importTool] : []),
               ...(this.backend.runLua ? [luaTool] : []),
               ...(this.backend.exportDocument ? [exportTool] : []),
+              ...(this.backend.exportSheet ? [exportSheetTool] : []),
               ...(this.backend.connectWidget ? [widgetTool] : []),
             ],
           },
@@ -2167,6 +2249,50 @@ export class BespritedMcpServer {
             : `Exported ${exported.format} (${exported.byteLength} bytes) at revision ${exported.revision}.`,
         });
         return { isError: false, content, structuredContent: structured };
+      }
+
+      if (toolName === exportSheetTool.name && this.backend.exportSheet) {
+        const parsed = exportSheetSchema.parse(args);
+        const exported = await this.backend.exportSheet(parsed);
+        let sheetOut: string | undefined;
+        let dataOut: string | undefined;
+        if (parsed.sheetOutputPath) {
+          const resolved = path.resolve(parsed.sheetOutputPath);
+          fs.mkdirSync(path.dirname(resolved), { recursive: true });
+          const temp = `${resolved}.part.${process.pid}`;
+          fs.writeFileSync(temp, Buffer.from(exported.pngBase64, "base64"));
+          fs.renameSync(temp, resolved);
+          sheetOut = resolved;
+        }
+        if (parsed.dataOutputPath) {
+          const resolved = path.resolve(parsed.dataOutputPath);
+          fs.mkdirSync(path.dirname(resolved), { recursive: true });
+          const temp = `${resolved}.part.${process.pid}`;
+          fs.writeFileSync(temp, exported.dataJson, "utf8");
+          fs.renameSync(temp, resolved);
+          dataOut = resolved;
+        }
+        const structured = {
+          document: exported.document,
+          revision: exported.revision,
+          width: exported.width,
+          height: exported.height,
+          byteLength: exported.byteLength,
+          data: JSON.parse(exported.dataJson),
+          ...(sheetOut ? { sheetOutputPath: sheetOut } : { pngBase64: exported.pngBase64 }),
+          ...(dataOut ? { dataOutputPath: dataOut } : {}),
+        };
+        return {
+          isError: false,
+          content: [
+            { type: "image", data: exported.pngBase64, mimeType: "image/png" },
+            {
+              type: "text",
+              text: `Exported ${exported.width}x${exported.height} sprite sheet (${exported.byteLength} bytes) at revision ${exported.revision}.`,
+            },
+          ],
+          structuredContent: structured,
+        };
       }
 
       if (toolName === copyTool.name && this.backend.copyRegion) {
